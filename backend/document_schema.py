@@ -1,0 +1,55 @@
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import JSON, CheckConstraint, DateTime, Index, Text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class StoredDocument(Base):
+    __tablename__ = "documents"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'completed', 'failed')",
+            name="ck_documents_status",
+        ),
+        CheckConstraint(
+            "(status = 'processing') = (lease_expires_at IS NOT NULL) AND "
+            "(status = 'failed') = (error_code IS NOT NULL) AND "
+            "(status = 'completed') = (page_count IS NOT NULL AND extraction IS NOT NULL)",
+            name="ck_documents_processing_state",
+        ),
+        Index("ix_documents_dispatch_at", "dispatch_at"),
+        Index("ix_documents_lease_expires_at", "lease_expires_at"),
+        CheckConstraint(
+            "upload_check_at IS NULL OR (status = 'pending' AND dispatch_at IS NULL)",
+            name="ck_documents_upload_state",
+        ),
+        Index("ix_documents_upload_check_at", "upload_check_at"),
+    )
+
+    document_id: Mapped[UUID] = mapped_column(primary_key=True)
+    filename: Mapped[str | None] = mapped_column(Text)
+    byte_size: Mapped[int]
+    status: Mapped[str] = mapped_column(Text)
+    attempts: Mapped[int]
+    dispatch_id: Mapped[UUID]
+    dispatch_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    upload_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    uploaded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    page_count: Mapped[int | None]
+    error_code: Mapped[str | None] = mapped_column(Text)
+    extraction: Mapped[dict | None] = mapped_column(JSON, deferred=True)
+
+
+COLLECTION_ORDER = (
+    StoredDocument.uploaded_at.desc().nulls_last(),
+    StoredDocument.document_id.desc(),
+)
+CONFIRMED_UPLOAD = StoredDocument.upload_check_at.is_(None)
+
+Index("ix_documents_collection", *COLLECTION_ORDER, postgresql_where=CONFIRMED_UPLOAD)
