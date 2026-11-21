@@ -17,11 +17,6 @@ from document_models import ExtractedDocument, ExtractedPage, PdfMetadata
 from document_schema import StoredDocument
 from document_settings import DatabaseSettings
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("DOCUMENTS_RUN_INDEX_CLI_INTEGRATION") != "1",
-    reason="requires PostgreSQL with pgvector available and a database-creating test role",
-)
-
 _BACKEND = Path(__file__).resolve().parents[1]
 _DOCUMENT_TEXT = "sentinel-private-extraction"
 _FILENAME = "sentinel-private-filename.pdf"
@@ -30,6 +25,10 @@ _ERROR_CODE = "embedding_unavailable"
 
 @pytest.fixture
 def index_database(monkeypatch):
+    if os.getenv("DOCUMENTS_RUN_INDEX_CLI_INTEGRATION") != "1":
+        pytest.skip(
+            "requires PostgreSQL with pgvector and a database-creating test role"
+        )
     settings = DatabaseSettings()
     database_name = f"test_index_cli_{uuid4().hex}"
     admin = create_engine(settings.database_url, isolation_level="AUTOCOMMIT")
@@ -66,6 +65,24 @@ def _cli(*arguments, env=None):
         text=True,
         timeout=15,
     )
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        (_DOCUMENT_TEXT,),
+        ("status", _DOCUMENT_TEXT),
+        ("status", uuid4(), f"--{_DOCUMENT_TEXT}"),
+        ("retry", uuid4(), "--failure-token", _DOCUMENT_TEXT),
+    ],
+)
+def test_invalid_arguments_do_not_echo_supplied_values(arguments):
+    result = _cli(*arguments)
+
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "usage:" in result.stderr
+    assert _DOCUMENT_TEXT not in result.stderr
 
 
 def _save_extraction(connection, page_text=_DOCUMENT_TEXT):

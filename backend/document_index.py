@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+from typing import Never
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -18,11 +19,10 @@ class _IndexCommandError(Exception):
     pass
 
 
-def _parse_uuid(value: str) -> UUID:
-    try:
-        return UUID(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError("expected a UUID") from None
+class _IndexArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> Never:
+        self.print_usage(sys.stderr)
+        self.exit(2, "Invalid arguments. Use --help for command usage.\n")
 
 
 def _summary(job: IndexJob) -> dict[str, str | int | None]:
@@ -60,18 +60,24 @@ def _get_job(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _IndexArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
     status = commands.add_parser("status", help="Show the current indexing job")
-    status.add_argument("document_id", type=_parse_uuid)
+    status.add_argument("document_id", type=UUID, metavar="DOCUMENT_UUID")
     status.set_defaults(failure_token=None)
     retry = commands.add_parser("retry", help="Schedule a failed indexing job")
-    retry.add_argument("document_id", type=_parse_uuid)
-    retry.add_argument("--failure-token", required=True, type=_parse_uuid)
+    retry.add_argument("document_id", type=UUID, metavar="DOCUMENT_UUID")
+    retry.add_argument(
+        "--failure-token", required=True, type=UUID, metavar="FAILURE_TOKEN_UUID"
+    )
     arguments = parser.parse_args()
 
     try:
-        engine = create_engine(DatabaseSettings().database_url, hide_parameters=True)
+        engine = create_engine(
+            DatabaseSettings().database_url,
+            connect_args={"connect_timeout": 3},
+            hide_parameters=True,
+        )
         try:
             with Session(engine) as session, session.begin():
                 summary = _summary(
