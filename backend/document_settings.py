@@ -44,9 +44,17 @@ class IngestionSettings(DatabaseSettings):
     minio_secure: bool = False
 
 
-class WorkerSettings(IngestionSettings):
+class BrokerSettings(BaseSettings):
     rabbitmq_host: str = "127.0.0.1"
     rabbitmq_port: int = 5672
     rabbitmq_user: str = "local_forge"
     rabbitmq_password: Annotated[SecretStr, Field(min_length=1)]
     rabbitmq_vhost: str = "/"
+
+
+class IndexWorkerSettings(DatabaseSettings, BrokerSettings):
+    pass
+
+
+class WorkerSettings(IngestionSettings, BrokerSettings):
+    pass

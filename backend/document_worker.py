@@ -2,12 +2,13 @@ import asyncio
 import logging
 from datetime import timedelta
 
-import aio_pika
-from aio_pika.abc import AbstractChannel, AbstractConnection, AbstractIncomingMessage
+from aio_pika.abc import AbstractConnection, AbstractIncomingMessage
 from aio_pika.exceptions import AMQPError, ChannelInvalidStateError
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
+from document_broker import connect_broker as connect_broker
+from document_broker import publish_message
 from document_models import (
     DeadLetter,
     ExtractedDocument,
@@ -24,18 +25,6 @@ from pdf_runner import PdfRunnerError, PdfRunnerUnavailable, run_pdf_extraction
 WORK_QUEUE = "local-forge.documents.extract"
 DEAD_LETTER_QUEUE = "local-forge.documents.dead"
 _logger = logging.getLogger(__name__)
-
-
-async def connect_broker(settings: WorkerSettings) -> AbstractConnection:
-    return await aio_pika.connect(
-        host=settings.rabbitmq_host,
-        port=settings.rabbitmq_port,
-        virtualhost=settings.rabbitmq_vhost,
-        login=settings.rabbitmq_user,
-        password=settings.rabbitmq_password.get_secret_value(),
-        heartbeat=30,
-        timeout=10,
-    )
 
 
 def _recover_upload(store: DocumentStore, storage: DocumentStorage) -> None:
@@ -87,22 +76,6 @@ def process_document(
     store.finish(message, outcome)
 
 
-async def _publish(
-    channel: AbstractChannel, queue: str, body: bytes, message_id: str | None = None
-) -> None:
-    await channel.default_exchange.publish(
-        aio_pika.Message(
-            body,
-            content_type="application/json",
-            delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-            message_id=message_id,
-        ),
-        routing_key=queue,
-        mandatory=True,
-        timeout=10,
-    )
-
-
 async def _run_session(
     connection: AbstractConnection,
     store: DocumentStore,
@@ -122,7 +95,7 @@ async def _run_session(
         await asyncio.to_thread(store.recover_expired)
         dispatch = await asyncio.to_thread(store.reserve_dispatch)
         if dispatch is not None:
-            await _publish(
+            await publish_message(
                 channel,
                 DEAD_LETTER_QUEUE if isinstance(dispatch, DeadLetter) else WORK_QUEUE,
                 dispatch.model_dump_json().encode(),
@@ -139,7 +112,7 @@ async def _run_session(
             message = JobMessage.model_validate_json(delivery.body)
         except ValidationError:
             _logger.warning("Dead-lettering a malformed PDF job message.")
-            await _publish(
+            await publish_message(
                 channel, DEAD_LETTER_QUEUE, b'{"error_code":"invalid_job_message"}'
             )
         else:
