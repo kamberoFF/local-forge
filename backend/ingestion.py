@@ -1,16 +1,30 @@
 import logging
+from binascii import Error as Base64Error
 from functools import cache
 from typing import Annotated
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, File, HTTPException, Response, UploadFile
+from fastapi import APIRouter, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi.exception_handlers import (
+    http_exception_handler,
+    request_validation_exception_handler,
+)
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
-from document_models import DocumentSummary, ExtractedDocument
+from document_cursor import DocumentCursor
+from document_models import (
+    DocumentPage,
+    DocumentSummary,
+    ExtractedDocument,
+    FailedDocumentStatus,
+    ReplayRequest,
+)
 from document_settings import DatabaseSettings, DocumentSettings, IngestionSettings
 from document_storage import DocumentStorage, DocumentStorageError
-from document_store import DocumentStore
+from document_store import DocumentStore, ReplayConflict
 from documents import PDF_MULTIPART_OVERHEAD_BYTES, read_pdf_upload
 
 _logger = logging.getLogger(__name__)
@@ -29,6 +43,23 @@ def get_document_storage() -> DocumentStorage:
 def _service_unavailable(exc: Exception) -> HTTPException:
     _logger.warning("Document service unavailable (%s).", type(exc).__name__)
     return HTTPException(status_code=503, detail="Document services are unavailable.")
+
+
+class _UncachedCollectionRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def no_store(request: Request) -> Response:
+            try:
+                response = await handle(request)
+            except RequestValidationError as exc:
+                response = await request_validation_exception_handler(request, exc)
+            except HTTPException as exc:
+                response = await http_exception_handler(request, exc)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+
+        return no_store
 
 
 def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
@@ -70,8 +101,34 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
         response.headers["Location"] = f"/api/documents/{document_id}"
         return summary
 
+    def list_documents(
+        limit: Annotated[int, Query(ge=1, le=100)] = 25,
+        cursor: Annotated[
+            str | None, Query(min_length=1, max_length=256, pattern=r"^[A-Za-z0-9_-]+$")
+        ] = None,
+    ) -> DocumentPage:
+        try:
+            after = DocumentCursor.decode(cursor) if cursor is not None else None
+        except (Base64Error, ValidationError) as exc:
+            raise HTTPException(
+                status_code=422, detail="Invalid document cursor."
+            ) from exc
+        try:
+            return get_document_store().list_documents(limit, after)
+        except (ValidationError, SQLAlchemyError) as exc:
+            raise _service_unavailable(exc) from exc
+
+    router.add_api_route(
+        "",
+        list_documents,
+        methods=["GET"],
+        route_class_override=_UncachedCollectionRoute,
+    )
+
     @router.get("/{document_id}")
-    def document_status(document_id: UUID, response: Response) -> DocumentSummary:
+    def document_status(
+        document_id: UUID, response: Response
+    ) -> FailedDocumentStatus | DocumentSummary:
         try:
             summary = get_document_store().get(document_id)
         except (ValidationError, SQLAlchemyError) as exc:
@@ -79,6 +136,23 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
         if summary is None:
             raise HTTPException(status_code=404, detail="Document not found.")
         response.headers["Cache-Control"] = "no-store"
+        return summary
+
+    @router.post("/{document_id}/replay", status_code=202)
+    def replay_document(
+        document_id: UUID, replay: ReplayRequest, response: Response
+    ) -> DocumentSummary:
+        try:
+            summary = get_document_store().replay(document_id, replay.failure_token)
+        except ReplayConflict as exc:
+            raise HTTPException(
+                status_code=409, detail="This failure is no longer eligible for replay."
+            ) from exc
+        except (ValidationError, SQLAlchemyError) as exc:
+            raise _service_unavailable(exc) from exc
+        if summary is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        response.headers["Location"] = f"/api/documents/{document_id}"
         return summary
 
     @router.get("/{document_id}/extraction")

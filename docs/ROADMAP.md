@@ -6,19 +6,49 @@
 - Local chat streaming. `POST /api/chat` streams newline-delimited events through the Ollama service.
 - Bounded PDF extraction. The original synchronous extraction endpoint uses an isolated PyMuPDF subprocess. It preserves PDF metadata and page numbers and enforces upload, page, output, and execution limits.
 - Durable asynchronous PDF processing. MinIO stores originals, RabbitMQ delivers jobs, and PostgreSQL records progress and results. SolidJS displays processing status. See the design and verification below.
+- Document collection and recovery. The Documents page lists saved uploads and lets an operator inspect and replay a failure. A read-only audit reports stored originals with no matching document row.
 
-## Current milestone · Document collection and recovery
+## Current milestone · Page-aware chunking and indexing
 
-Ready for design. Start with a paginated list of persisted documents and failed-job details. Follow with an explicit operator action to replay a failed document and a way to audit originals from before upload reservations.
-
-- Dependencies. The document status and extraction APIs, durable dispatch, and stable MinIO object keys.
-- Acceptance. A fresh browser can find an earlier upload and open its extraction. An operator can inspect a failure and replay it under the same document ID. Repeated replay requests converge to one active job. Reconciliation keeps any original still referenced by PostgreSQL.
+Persist stable chunk IDs and page references, select a local embedding model, and index chunks in pgvector and PostgreSQL full-text search. Accept when repeated indexing converges and chunks retain their source coordinates.
 
 ## Upcoming milestones
 
-1. Page-aware chunking and indexing. Persist stable chunk IDs and page references, select a local embedding model, and index chunks in pgvector and PostgreSQL full-text search. Accept when repeated indexing converges and chunks retain their source coordinates.
-2. Retrieval and cited answers. Add hybrid retrieval and stream an Ollama answer grounded in indexed documents. Add page previews for citation targets. Accept when known queries retrieve expected sources and citations navigate to the original page.
-3. Operational visibility. Instrument ingestion latency, retries, and backlog across API and worker. Accept when a failed document can be traced from upload to terminal outcome through its document ID.
+1. Retrieval and cited answers. Add hybrid retrieval and stream an Ollama answer grounded in indexed documents. Add page previews for citation targets. Accept when known queries retrieve expected sources and citations navigate to the original page.
+2. Operational visibility. Instrument ingestion latency, retries, and backlog across API and worker. Accept when a failed document can be traced from upload to terminal outcome through its document ID.
+
+## Document collection and recovery
+
+The collection uses a partial PostgreSQL index for confirmed uploads, ordered by upload time and document ID. Older rows keep a null upload time and follow dated uploads. Replay uses the terminal dispatch ID as the failure token and waits for the persisted notification confirmation before scheduling a new dispatch under the same document ID. The audit checks every batch of keys against PostgreSQL, where any document row protects its original.
+
+### Acceptance and verification
+
+- Traversed tied timestamps and undated rows exactly once while inserting an upload ahead of the cursor. Opened a pre-migration extraction after upgrading from `0002_upload_reservations`. Verified bounded summaries, generic database errors, and exclusion of unconfirmed reservations until recovery.
+- In a fresh Chromium session, opened an older extraction from the second page. Verified that reload and Back restore the selection and Home clears it. Uploaded a PDF, replayed its transient failure, and opened the resulting extraction under the original URL. SolidJS tests verified that an accepted replay continues updating the collection after a different document is selected.
+- Issued concurrent replays against PostgreSQL and observed one `202` and one `409`. The worker ignored a stale delivery, and a delayed request with the same token conflicted after a new failure. The browser replay committed with RabbitMQ stopped and completed after RabbitMQ restarted.
+- Verified the audit against MinIO and PostgreSQL with absent and empty buckets, unrelated keys, and confirmed, failed, and reserved documents. Every fixture object's size and ETag matched after both a successful audit and an interrupted audit.
+
+### Local baseline
+
+Measured on Windows 11 with an AMD Ryzen 7 7735HS and Docker Desktop running Linux containers with 16 logical CPUs and 7.4 GiB of memory. The isolated Compose project ran PostgreSQL 17.12, MinIO, and RabbitMQ. The FastAPI process ran on the host and used the default connection pool and timeouts. The benchmarks ran without a worker.
+
+The collection fixture contained 10,000 confirmed summaries, each for a 128-byte upload. Of these, 8,000 shared timestamps in groups of 20 and 2,000 had no upload time. A 400-request warm-up traversed all 10,000 unique IDs at the default page size of 25. The HTTP client reused its connection and rotated among the three positions for 60 requests each. All 580 responses succeeded and returned 25 summaries each.
+
+| Cursor position | Median | p95 | Range |
+| --- | ---: | ---: | ---: |
+| First page | 6.389 ms | 6.925 ms | 5.685–7.366 ms |
+| After 7,000 rows, dated | 6.801 ms | 7.822 ms | 6.293–9.062 ms |
+| After 9,500 rows, undated | 6.643 ms | 7.499 ms | 6.138–7.673 ms |
+
+`EXPLAIN (ANALYZE, BUFFERS)` showed a `Limit` over an `Index Scan using ix_documents_collection` in all three cases. Each plan read 26 rows without a sort.
+
+| Cursor position | Index condition | Shared buffer hits | Execution time |
+| --- | --- | ---: | ---: |
+| First page | Full index order | 6 | 0.025 ms |
+| Dated | `ROW(uploaded_at, document_id) < ROW(cursor_time, cursor_id)` | 7 | 0.042 ms |
+| Undated | `uploaded_at IS NULL AND document_id < cursor_id` | 27 | 0.039 ms |
+
+The audit scanned 1,000 objects of 128 bytes each, with 500 matched and 500 unmatched IDs interleaved by key. PostgreSQL lookups used batches of 200 IDs. Five `python -m audit_originals` processes each printed the expected 500 candidates. Including Python startup, the median was 1,408 ms and the range was 1,381–1,592 ms. All 1,000 ETags and sizes matched after the scans.
 
 ## Asynchronous PDF processing
 

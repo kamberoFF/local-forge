@@ -11,13 +11,17 @@ from sqlalchemy import (
     create_engine,
     func,
     select,
+    tuple_,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
+from document_cursor import DocumentCursor
 from document_models import (
     DeadLetter,
+    DocumentPage,
     DocumentSummary,
     ExtractedDocument,
+    FailedDocumentStatus,
     JobMessage,
     PdfErrorCode,
     ProcessingError,
@@ -35,6 +39,10 @@ _UPLOAD_RECHECK_INTERVAL = timedelta(minutes=5)
 class ClaimedDocument:
     filename: str | None
     byte_size: int
+
+
+class ReplayConflict(Exception):
+    pass
 
 
 class Base(DeclarativeBase):
@@ -71,10 +79,33 @@ class _Document(Base):
     dispatch_id: Mapped[UUID]
     dispatch_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     upload_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    uploaded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     page_count: Mapped[int | None]
     error_code: Mapped[str | None] = mapped_column(Text)
     extraction: Mapped[dict | None] = mapped_column(JSON, deferred=True)
+
+
+_COLLECTION_ORDER = (
+    _Document.uploaded_at.desc().nulls_last(),
+    _Document.document_id.desc(),
+)
+_CONFIRMED_UPLOAD = _Document.upload_check_at.is_(None)
+_COLLECTION_QUERY = (
+    select(
+        _Document.document_id,
+        _Document.filename,
+        _Document.byte_size,
+        _Document.status,
+        _Document.attempts,
+        _Document.page_count,
+        _Document.error_code,
+        _Document.uploaded_at,
+    )
+    .where(_CONFIRMED_UPLOAD)
+    .order_by(*_COLLECTION_ORDER)
+)
+Index("ix_documents_collection", *_COLLECTION_ORDER, postgresql_where=_CONFIRMED_UPLOAD)
 
 
 def _schedule_failure(
@@ -116,6 +147,7 @@ class DocumentStore:
                     status=ProcessingStatus.PENDING,
                     attempts=0,
                     dispatch_id=uuid4(),
+                    uploaded_at=now,
                     upload_check_at=now + _UPLOAD_GRACE_PERIOD,
                 )
             )
@@ -147,10 +179,89 @@ class DocumentStore:
             document.upload_check_at = now + _UPLOAD_RECHECK_INTERVAL
             return document.document_id, document.byte_size
 
-    def get(self, document_id: UUID) -> DocumentSummary | None:
+    def list_documents(self, limit: int, after: DocumentCursor | None) -> DocumentPage:
+        with self._sessions() as session:
+            batch_size = limit + 1
+            if after is None:
+                rows = list(session.execute(_COLLECTION_QUERY.limit(batch_size)))
+            elif after.uploaded_at is None:
+                rows = list(
+                    session.execute(
+                        _COLLECTION_QUERY.where(
+                            _Document.uploaded_at.is_(None),
+                            _Document.document_id < after.document_id,
+                        ).limit(batch_size)
+                    )
+                )
+            else:
+                rows = list(
+                    session.execute(
+                        _COLLECTION_QUERY.where(
+                            tuple_(_Document.uploaded_at, _Document.document_id)
+                            < (after.uploaded_at, after.document_id)
+                        ).limit(batch_size)
+                    )
+                )
+                if len(rows) < batch_size:
+                    rows.extend(
+                        session.execute(
+                            _COLLECTION_QUERY.where(
+                                _Document.uploaded_at.is_(None)
+                            ).limit(batch_size - len(rows))
+                        )
+                    )
+
+            page = rows[:limit]
+            next_cursor = None
+            if len(rows) > limit:
+                last = page[-1]
+                next_cursor = DocumentCursor(
+                    uploaded_at=last.uploaded_at, document_id=last.document_id
+                ).encode()
+            return DocumentPage(
+                items=[DocumentSummary.model_validate(row) for row in page],
+                next_cursor=next_cursor,
+            )
+
+    def get(self, document_id: UUID) -> DocumentSummary | FailedDocumentStatus | None:
         with self._sessions() as session:
             document = session.get(_Document, document_id)
-            return DocumentSummary.model_validate(document) if document else None
+            if document is None:
+                return None
+            summary = DocumentSummary.model_validate(document)
+            if summary.status == ProcessingStatus.FAILED:
+                return FailedDocumentStatus(
+                    **summary.model_dump(),
+                    failure_token=document.dispatch_id,
+                    failure_notification_confirmed=document.dispatch_at is None,
+                )
+            return summary
+
+    def existing_document_ids(self, ids: tuple[UUID, ...]) -> set[UUID]:
+        with self._sessions() as session:
+            return set(
+                session.scalars(
+                    select(_Document.document_id).where(_Document.document_id.in_(ids))
+                )
+            )
+
+    def replay(self, document_id: UUID, failure_token: UUID) -> DocumentSummary | None:
+        with self._sessions.begin() as session:
+            document = session.get(_Document, document_id, with_for_update=True)
+            if document is None:
+                return None
+            if (
+                document.status != ProcessingStatus.FAILED
+                or document.dispatch_id != failure_token
+                or document.dispatch_at is not None
+            ):
+                raise ReplayConflict
+            document.status = ProcessingStatus.PENDING
+            document.error_code = None
+            document.attempts = 0
+            document.dispatch_id = uuid4()
+            document.dispatch_at = session.scalar(select(func.clock_timestamp()))
+            return DocumentSummary.model_validate(document)
 
     def get_extraction(
         self, document_id: UUID

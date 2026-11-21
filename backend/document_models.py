@@ -1,4 +1,5 @@
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID
 
 from pydantic import (
@@ -91,6 +92,24 @@ class DocumentSummary(BaseModel):
     attempts: int
     page_count: int | None
     error_code: PdfErrorCode | ProcessingError | None
+
+
+class FailedDocumentStatus(DocumentSummary):
+    status: Literal[ProcessingStatus.FAILED]
+    error_code: PdfErrorCode | ProcessingError
+    failure_token: UUID
+    failure_notification_confirmed: bool
+
+
+class DocumentPage(BaseModel):
+    items: list[DocumentSummary]
+    next_cursor: str | None
+
+
+class ReplayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    failure_token: UUID
 
 
 class JobMessage(BaseModel):

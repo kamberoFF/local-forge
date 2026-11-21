@@ -3,8 +3,11 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import timedelta
+from io import BytesIO
+from threading import Barrier
 from time import monotonic, sleep
 from uuid import UUID, uuid4
 
@@ -15,7 +18,7 @@ from fastapi.testclient import TestClient
 from minio import Minio
 from sqlalchemy import Uuid, bindparam, create_engine, text
 
-from document_models import PdfErrorCode
+from document_models import DeadLetter, JobMessage, PdfErrorCode
 from document_settings import WorkerSettings
 from document_storage import DocumentStorageError
 from document_store import DocumentStore
@@ -62,6 +65,33 @@ def _wait_for_status(client: TestClient, document_id: str, state: str, attempts:
         return None
 
     return _wait_for(observe)
+
+
+def _failure_with_notification(client: TestClient, document_id: str) -> dict:
+    def observe():
+        status = _status(client, document_id)
+        return status if status.get("failure_notification_confirmed") else None
+
+    return _wait_for(observe)
+
+
+def _replay(client: TestClient, document_id: str, token: str):
+    return client.post(
+        f"/api/documents/{document_id}/replay", json={"failure_token": token}
+    )
+
+
+def _execute_sql(settings: WorkerSettings, sql: str, **params):
+    engine = create_engine(settings.database_url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(text(sql), params)
+    finally:
+        engine.dispose()
+
+
+async def _open_channel(broker):
+    return await broker.channel(publisher_confirms=True, on_return_raises=True)
 
 
 @contextmanager
@@ -119,7 +149,7 @@ def services(monkeypatch):
         finally:
             engine.dispose()
         if client.bucket_exists(settings.minio_bucket):
-            for obj in client.list_objects(settings.minio_bucket):
+            for obj in client.list_objects(settings.minio_bucket, recursive=True):
                 client.remove_object(settings.minio_bucket, obj.object_name)
             client.remove_bucket(settings.minio_bucket)
 
@@ -152,6 +182,7 @@ def test_worker_recovers_original_after_upload_is_interrupted(
             settings.minio_bucket, f"{document_id}.pdf"
         ).size == len(original)
         assert _status(client, str(document_id))["attempts"] == 0
+        assert client.get("/api/documents").json() == {"items": [], "next_cursor": None}
         assert DocumentStore(settings).reserve_dispatch() is None
 
         engine = create_engine(settings.database_url)
@@ -172,6 +203,9 @@ def test_worker_recovers_original_after_upload_is_interrupted(
             result = client.get(f"/api/documents/{document_id}/extraction")
             assert result.status_code == 200
             assert result.json()["pages"][0]["text"].strip() == "Recovered original"
+            assert client.get("/api/documents").json()["items"][0][
+                "document_id"
+            ] == str(document_id)
 
 
 def test_real_worker_recovers_and_persists_processing_outcomes(
@@ -193,10 +227,7 @@ def test_real_worker_recovers_and_persists_processing_outcomes(
         broker = runner.run(connect_broker(settings))
         cleanup.callback(lambda: runner.run(broker.close()))
 
-        async def open_channel():
-            return await broker.channel(publisher_confirms=True, on_return_raises=True)
-
-        channel = runner.run(open_channel())
+        channel = runner.run(_open_channel(broker))
         runner.run(channel.declare_queue(WORK_QUEUE, durable=True))
         dead_letters = runner.run(
             channel.declare_queue(DEAD_LETTER_QUEUE, durable=True)
@@ -301,3 +332,363 @@ def test_real_worker_recovers_and_persists_processing_outcomes(
             (1, "Stored page"),
             (2, ""),
         ]
+
+
+def test_collection_pages_tied_and_undated_uploads_during_new_upload(services):
+    settings, _, created_ids = services
+    original = b"%PDF-1.7\nfixture"
+
+    with TestClient(app) as client:
+        empty = client.get("/api/documents")
+        assert empty.status_code == 200
+        assert empty.headers["cache-control"] == "no-store"
+        assert empty.json() == {"items": [], "next_cursor": None}
+
+        reserved_id = uuid4()
+        created_ids.append(reserved_id)
+        DocumentStore(settings).reserve_upload(
+            reserved_id, "reserved.pdf", len(original)
+        )
+        assert _status(client, str(reserved_id))["status"] == "pending"
+
+        first = _upload(client, original)
+        created_ids.append(UUID(first))
+        single = client.get("/api/documents?limit=1").json()
+        assert single["next_cursor"] is None
+        assert [item["document_id"] for item in single["items"]] == [first]
+
+        saved = [first]
+        for _ in range(5):
+            document_id = _upload(client, original)
+            created_ids.append(UUID(document_id))
+            saved.append(document_id)
+        dated, undated = saved[:3], saved[3:]
+        for document_id in dated:
+            _execute_sql(
+                settings,
+                "UPDATE documents SET uploaded_at = '2024-01-01T12:00:00Z' "
+                "WHERE document_id = :id",
+                id=document_id,
+            )
+        for document_id in undated:
+            _execute_sql(
+                settings,
+                "UPDATE documents SET uploaded_at = NULL WHERE document_id = :id",
+                id=document_id,
+            )
+
+        response = client.get("/api/documents?limit=2")
+        assert response.status_code == 200, response.text
+        page = response.json()
+        collected = []
+        sizes = []
+        new_document = _upload(client, original)
+        created_ids.append(UUID(new_document))
+        for _ in range(3):
+            sizes.append(len(page["items"]))
+            for summary in page["items"]:
+                assert summary.keys() == {
+                    "document_id",
+                    "filename",
+                    "byte_size",
+                    "status",
+                    "attempts",
+                    "page_count",
+                    "error_code",
+                }
+                collected.append(summary["document_id"])
+            if page["next_cursor"] is None:
+                break
+            response = client.get(
+                "/api/documents", params={"limit": 2, "cursor": page["next_cursor"]}
+            )
+            assert response.status_code == 200, response.text
+            page = response.json()
+        assert sizes == [2, 2, 2]
+        assert page["next_cursor"] is None
+        assert collected == sorted(dated, reverse=True) + sorted(undated, reverse=True)
+        refreshed = client.get("/api/documents?limit=1").json()
+        assert refreshed["items"][0]["document_id"] == new_document
+        assert (
+            client.get(
+                "/api/documents?limit=2",
+                params={
+                    "cursor": client.get("/api/documents?limit=5").json()[
+                        "next_cursor"
+                    ],
+                },
+            ).json()["next_cursor"]
+            is None
+        )
+
+        get_document_store.cache_clear()
+        with pytest.MonkeyPatch.context() as fault:
+            fault.setenv("POSTGRES_PORT", "1")
+            response = client.get("/api/documents")
+            assert response.status_code == 503
+            assert response.json() == {"detail": "Document services are unavailable."}
+        get_document_store.cache_clear()
+
+
+def test_failed_replay_rejects_pending_notification_duplicates_and_stale_jobs(
+    services, tmp_path
+):
+    settings, _, created_ids = services
+    original = b"%PDF-1.7\ntruncated"
+    store = DocumentStore(settings)
+
+    with TestClient(app) as client, asyncio.Runner() as runner, ExitStack() as cleanup:
+        invalid = _upload(client, original)
+        created_ids.append(UUID(invalid))
+        missing = _replay(client, str(uuid4()), str(uuid4()))
+        assert missing.status_code == 404
+        assert _replay(client, invalid, str(uuid4())).status_code == 409
+        old_job = store.reserve_dispatch()
+        assert isinstance(old_job, JobMessage)
+        assert store.claim(old_job, timedelta(seconds=30)) is not None
+        store.finish(old_job, PdfErrorCode.INVALID)
+        failure = _status(client, invalid)
+        token = failure["failure_token"]
+        assert failure["error_code"] == "invalid"
+        assert failure["failure_notification_confirmed"] is False
+        assert _replay(client, invalid, token).status_code == 409
+        with _running_worker(tmp_path):
+            assert _failure_with_notification(client, invalid)["failure_token"] == token
+        assert _replay(client, invalid, str(uuid4())).status_code == 409
+
+        start = Barrier(2, timeout=5)
+
+        def request_replay(_):
+            start.wait()
+            return _replay(client, invalid, token)
+
+        with ThreadPoolExecutor(max_workers=2) as requests:
+            responses = list(requests.map(request_replay, range(2)))
+        assert sorted(response.status_code for response in responses) == [202, 409]
+        accepted = next(
+            response for response in responses if response.status_code == 202
+        )
+        assert accepted.headers["location"] == f"/api/documents/{invalid}"
+        assert accepted.json() == {
+            "document_id": invalid,
+            "filename": "sample.pdf",
+            "byte_size": len(original),
+            "status": "pending",
+            "attempts": 0,
+            "page_count": None,
+            "error_code": None,
+        }
+        assert "failure_token" not in _status(client, invalid)
+
+        # Hold the new dispatch so the real worker sees the stale delivery first.
+        _execute_sql(
+            settings,
+            "UPDATE documents SET dispatch_at = clock_timestamp() + interval '1 minute' "
+            "WHERE document_id = :id",
+            id=invalid,
+        )
+        broker = runner.run(connect_broker(settings))
+        cleanup.callback(lambda: runner.run(broker.close()))
+        channel = runner.run(_open_channel(broker))
+        runner.run(
+            channel.default_exchange.publish(
+                aio_pika.Message(old_job.model_dump_json().encode()),
+                routing_key=WORK_QUEUE,
+                mandatory=True,
+            )
+        )
+        store.confirm_dead_letter(
+            DeadLetter(
+                document_id=UUID(invalid),
+                dispatch_id=UUID(token),
+                attempts=1,
+                error_code=PdfErrorCode.INVALID,
+            )
+        )
+        with _running_worker(tmp_path):
+            worker_log = tmp_path / "worker.log"
+            _wait_for(
+                lambda: (
+                    "Listening for PDF processing jobs." in worker_log.read_text()
+                    or None
+                )
+            )
+            # A one-message marker enqueued behind the stale delivery also goes through
+            # the worker. Its dead letter proves the earlier delivery was handled.
+            runner.run(
+                channel.default_exchange.publish(
+                    aio_pika.Message(b"invalid-marker"),
+                    routing_key=WORK_QUEUE,
+                    mandatory=True,
+                )
+            )
+            letters = runner.run(channel.declare_queue(DEAD_LETTER_QUEUE, durable=True))
+
+            def saw_marker():
+                delivery = runner.run(letters.get(fail=False, timeout=5))
+                if delivery is None:
+                    return None
+                runner.run(delivery.ack())
+                return (
+                    json.loads(delivery.body)["error_code"] == "invalid_job_message"
+                    or None
+                )
+
+            _wait_for(saw_marker)
+            assert _status(client, invalid)["attempts"] == 0
+            _execute_sql(
+                settings,
+                "UPDATE documents SET dispatch_at = clock_timestamp() "
+                "WHERE document_id = :id AND dispatch_at IS NOT NULL",
+                id=invalid,
+            )
+            next_failure = _failure_with_notification(client, invalid)
+            assert next_failure["attempts"] == 1
+            assert next_failure["error_code"] == "invalid"
+            assert next_failure["failure_token"] != token
+            assert _replay(client, invalid, token).status_code == 409
+        assert (
+            _replay(client, invalid, next_failure["failure_token"]).status_code == 202
+        )
+        current_job = store.reserve_dispatch()
+        assert isinstance(current_job, JobMessage)
+        assert store.claim(current_job, timedelta(seconds=30))
+        store.finish(old_job, PdfErrorCode.INVALID)
+        assert _status(client, invalid)["status"] == "processing"
+        assert get_document_storage().load(UUID(invalid), len(original)) == original
+
+
+def test_transient_failure_replays_with_the_same_original_after_broker_outage(
+    services, tmp_path, monkeypatch
+):
+    _, _, created_ids = services
+    with pymupdf.open() as pdf:
+        pdf.new_page().insert_text((72, 72), "Replay recovered original")
+        original = pdf.tobytes()
+
+    with TestClient(app) as client:
+        document_id = _upload(client, original)
+        created_ids.append(UUID(document_id))
+        with monkeypatch.context() as fault:
+            fault.setenv("DOCUMENTS_EXTRACTION_TIMEOUT_SECONDS", "0.001")
+            with _running_worker(tmp_path):
+                failure = _failure_with_notification(client, document_id)
+        assert failure["error_code"] == "processing_unavailable"
+        assert failure["attempts"] == 3
+        assert get_document_storage().load(UUID(document_id), len(original)) == original
+
+        with monkeypatch.context() as disconnected:
+            disconnected.setenv("RABBITMQ_PORT", "1")
+            with _running_worker(tmp_path):
+                _wait_for(
+                    lambda: (
+                        "Worker connection interrupted"
+                        in (tmp_path / "worker.log").read_text()
+                        or None
+                    )
+                )
+                accepted = _replay(client, document_id, failure["failure_token"])
+                assert accepted.status_code == 202
+                pending = _status(client, document_id)
+                assert pending["status"] == "pending"
+                assert pending["attempts"] == 0
+
+        with _running_worker(tmp_path):
+            _wait_for_status(client, document_id, "completed", 1)
+        result = client.get(f"/api/documents/{document_id}/extraction")
+        assert result.status_code == 200
+        assert result.json()["document_id"] == document_id
+        assert result.json()["pages"][0]["text"].strip() == "Replay recovered original"
+        assert get_document_storage().load(UUID(document_id), len(original)) == original
+
+
+def test_originals_audit_preserves_every_object_on_success_and_interruption(services):
+    settings, minio, created_ids = services
+    store = DocumentStore(settings)
+    minio.make_bucket(settings.minio_bucket)
+
+    def audit(*command, **env):
+        return subprocess.run(
+            [sys.executable, *(command or ("-m", "audit_originals"))],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={**os.environ, **env},
+        )
+
+    empty = audit()
+    assert (empty.returncode, empty.stdout, empty.stderr) == (0, "", "")
+    absent = audit(MINIO_BUCKET=f"missing-{uuid4().hex}")
+    assert (absent.returncode, absent.stdout, absent.stderr) == (0, "", "")
+
+    confirmed, failed, reserved = [uuid4() for _ in range(3)]
+    created_ids.extend((confirmed, failed, reserved))
+    data = b"Original bytes"
+    for document_id in (confirmed, failed, reserved):
+        store.reserve_upload(document_id, "fixture.pdf", len(data))
+    store.confirm_upload(failed)
+    job = store.reserve_dispatch()
+    assert isinstance(job, JobMessage) and job.document_id == failed
+    assert store.claim(job, timedelta(seconds=30))
+    store.finish(job, PdfErrorCode.INVALID)
+    store.confirm_upload(confirmed)
+
+    orphans = [f"{UUID(int=index)}.pdf" for index in (1, 2)]
+    keys = {
+        *orphans,
+        "notes.txt",
+        f"backup/{uuid4()}.pdf",
+        f"{str(uuid4()).upper()}.pdf",
+        *(f"{document_id}.pdf" for document_id in (confirmed, failed, reserved)),
+    }
+    for key in keys:
+        minio.put_object(settings.minio_bucket, key, BytesIO(data), len(data))
+
+    def snapshot():
+        return {
+            obj.object_name: (obj.etag, obj.size)
+            for obj in minio.list_objects(settings.minio_bucket, recursive=True)
+        }
+
+    before = snapshot()
+    assert before.keys() == keys
+    result = audit()
+    assert (result.returncode, result.stdout.splitlines(), result.stderr) == (
+        0,
+        orphans,
+        "",
+    )
+    assert snapshot() == before
+
+    interrupted = audit(
+        "-c",
+        """
+import audit_originals
+from document_store import DocumentStore
+
+class InterruptedStore(DocumentStore):
+    calls = 0
+
+    def existing_document_ids(self, ids):
+        self.calls += 1
+        if self.calls == 2:
+            raise KeyboardInterrupt
+        return super().existing_document_ids(ids)
+
+audit_originals.BATCH_SIZE = 1
+audit_originals.DocumentStore = InterruptedStore
+raise SystemExit(audit_originals.main())
+""",
+    )
+    assert interrupted.returncode == 130
+    assert interrupted.stdout.splitlines() == [orphans[0]]
+    assert "incomplete" in interrupted.stderr
+    assert snapshot() == before
+
+    for env in ({"MINIO_PORT": "1"}, {"POSTGRES_PORT": "1"}):
+        result = audit(**env)
+        assert (result.returncode, result.stdout) == (1, "")
+        assert (
+            result.stderr.strip()
+            == "Originals audit could not finish. Any output is incomplete."
+        )

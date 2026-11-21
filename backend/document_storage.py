@@ -1,5 +1,7 @@
+from collections.abc import Iterator
 from io import BytesIO
 from uuid import UUID
+from xml.etree.ElementTree import ParseError
 
 from minio import Minio
 from minio.error import MinioException, S3Error
@@ -23,6 +25,14 @@ class DocumentStorage:
             secure=settings.minio_secure,
             http_client=PoolManager(timeout=Timeout(connect=3, read=5), retries=False),
         )
+
+    def list_keys(self) -> Iterator[str]:
+        try:
+            if self._client.bucket_exists(self._bucket):
+                for obj in self._client.list_objects(self._bucket, recursive=True):
+                    yield obj.object_name
+        except (MinioException, HTTPError, OSError, ParseError, ValueError) as exc:
+            raise DocumentStorageError("Could not list stored originals.") from exc
 
     def save(self, document_id: UUID, data: bytes) -> None:
         try:

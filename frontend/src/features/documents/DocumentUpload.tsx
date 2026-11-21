@@ -1,20 +1,17 @@
-import { createSignal, onSettled, Show } from 'solid-js';
+import { useSearchParams } from '@solidjs/router';
+import { createEffect, createSignal, onSettled, Show } from 'solid-js';
 
 import {
   DocumentApiError,
   getExtractionUrl,
   getStatus,
   isDocumentId,
+  listDocuments,
+  replayDocument,
   uploadPdf,
 } from './api';
-import type { DocumentStatus } from './api';
-
-const statusLabels = {
-  pending: 'Pending',
-  processing: 'Processing',
-  completed: 'Completed',
-  failed: 'Failed',
-} satisfies Record<DocumentStatus['status'], string>;
+import type { DocumentPage, DocumentStatus, DocumentSummary } from './api';
+import DocumentCollection, { statusLabels } from './DocumentCollection';
 
 const failureMessages: ReadonlyMap<string, string> = new Map([
   ['empty', 'The PDF is empty.'],
@@ -35,54 +32,182 @@ const failureMessages: ReadonlyMap<string, string> = new Map([
   ],
   [
     'processing_interrupted',
-    'Processing was interrupted repeatedly. Upload the PDF again.',
+    'Processing was interrupted repeatedly.',
   ],
+  ['processing_unavailable', 'An original or a processing service was unavailable.'],
 ]);
 
+type FailedDocument = Extract<DocumentStatus, { status: 'failed' }>;
+type StatusMonitor = {
+  controller: AbortController;
+  followUntilFinished: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+};
+type CollectionRequest = {
+  controller: AbortController;
+  updates: Map<string, DocumentSummary>;
+};
+
 export default function DocumentUpload() {
+  const [search, setSearch] = useSearchParams();
+  const selectedId = () => {
+    const id = search.document;
+    return typeof id === 'string' && isDocumentId(id) ? id : undefined;
+  };
   const [document, setDocument] = createSignal<DocumentStatus>();
   const [uploading, setUploading] = createSignal(false);
   const [uploadError, setUploadError] = createSignal('');
   const [statusError, setStatusError] = createSignal('');
+  const [replaying, setReplaying] = createSignal(false);
+  const [replayError, setReplayError] = createSignal(false);
+  const [page, setPage] = createSignal<DocumentPage>({ items: [], next_cursor: null });
+  const [loadingCollection, setLoadingCollection] = createSignal(true);
+  const [collectionError, setCollectionError] = createSignal(false);
   let upload: AbortController | undefined;
-  let monitor: AbortController | undefined;
-  let pollTimer: ReturnType<typeof setTimeout> | undefined;
+  let currentSelection: string | undefined;
+  const monitors = new Map<string, StatusMonitor>();
+  let replay: AbortController | undefined;
+  let collectionRequest: CollectionRequest | undefined;
+  let statusView: HTMLDivElement | undefined;
 
-  function stopMonitoring() {
-    monitor?.abort();
-    clearTimeout(pollTimer);
+  async function loadPage(cursor: string | null) {
+    if (collectionRequest) return;
+    const request: CollectionRequest = {
+      controller: new AbortController(),
+      updates: new Map(),
+    };
+    collectionRequest = request;
+    const { signal } = request.controller;
+    setLoadingCollection(true);
+    setCollectionError(false);
+    try {
+      const next = await listDocuments(cursor, signal);
+      if (signal.aborted) return;
+      setPage((previous) => {
+        const items = next.items.map((item) =>
+          request.updates.get(item.document_id) ?? item,
+        );
+        return {
+          items: cursor === null ? items : [...previous.items, ...items],
+          next_cursor: next.next_cursor,
+        };
+      });
+    } catch {
+      if (!signal.aborted) setCollectionError(true);
+    } finally {
+      if (!signal.aborted) {
+        collectionRequest = undefined;
+        setLoadingCollection(false);
+      }
+    }
   }
 
-  async function poll(id: string, signal: AbortSignal) {
+  function reloadCollection() {
+    collectionRequest?.controller.abort();
+    collectionRequest = undefined;
+    setPage({ items: [], next_cursor: null });
+    void loadPage(null);
+  }
+
+  function updateListedDocument(summary: DocumentSummary) {
+    collectionRequest?.updates.set(summary.document_id, summary);
+    setPage((previous) => ({
+      ...previous,
+      items: previous.items.map((item) =>
+        item.document_id === summary.document_id ? summary : item,
+      ),
+    }));
+  }
+
+  function stopMonitoring(id: string) {
+    const monitor = monitors.get(id);
+    if (monitor) {
+      monitor.controller.abort();
+      clearTimeout(monitor.timer);
+      monitors.delete(id);
+    }
+  }
+
+  async function poll(id: string, monitor: StatusMonitor) {
+    const { signal } = monitor.controller;
     try {
       const next = await getStatus(id, signal);
       if (signal.aborted) return;
-      setDocument(next);
-      setStatusError('');
-      if (next.status === 'completed' || next.status === 'failed') return;
+      if (currentSelection === id) {
+        setDocument(next);
+        setStatusError('');
+      }
+      updateListedDocument(next);
+      if (next.status === 'completed' || next.status === 'failed') {
+        stopMonitoring(id);
+        return;
+      }
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof DocumentApiError && error.status === 404) {
-        setStatusError('This document could not be found.');
+        if (currentSelection === id) setStatusError('This document could not be found.');
+        stopMonitoring(id);
         return;
       }
-      setStatusError('Could not check processing status. Retrying…');
+      if (currentSelection === id) {
+        setStatusError('Could not check processing status. Retrying…');
+      }
     }
-    pollTimer = setTimeout(() => void poll(id, signal), 1500);
+    monitor.timer = setTimeout(() => void poll(id, monitor), 1500);
   }
 
-  function startMonitoring(id: string) {
-    stopMonitoring();
-    monitor = new AbortController();
-    void poll(id, monitor.signal);
+  function startMonitoring(id: string, followUntilFinished = false) {
+    const monitor: StatusMonitor = {
+      controller: new AbortController(),
+      followUntilFinished:
+        followUntilFinished || (monitors.get(id)?.followUntilFinished ?? false),
+    };
+    stopMonitoring(id);
+    monitors.set(id, monitor);
+    void poll(id, monitor);
+  }
+
+  function selectDocument(id?: string, accepted?: DocumentStatus) {
+    if (
+      currentSelection &&
+      currentSelection !== id &&
+      !monitors.get(currentSelection)?.followUntilFinished
+    ) {
+      stopMonitoring(currentSelection);
+    }
+    currentSelection = id;
+    replay?.abort();
+    replay = undefined;
+    setReplaying(false);
+    setReplayError(false);
+    setStatusError('');
+    setDocument(accepted);
+    if (id) startMonitoring(id, accepted !== undefined);
+  }
+
+  createEffect(selectedId, (id) => {
+    if (id !== currentSelection) selectDocument(id);
+  });
+
+  function focusSelection(event: MouseEvent) {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) return;
+    statusView?.focus();
   }
 
   onSettled(() => {
-    const id = new URL(window.location.href).searchParams.get('document');
-    if (id && isDocumentId(id)) startMonitoring(id);
+    reloadCollection();
     return () => {
       upload?.abort();
-      stopMonitoring();
+      replay?.abort();
+      collectionRequest?.controller.abort();
+      for (const id of monitors.keys()) stopMonitoring(id);
     };
   });
 
@@ -104,13 +229,10 @@ export default function DocumentUpload() {
     try {
       const accepted = await uploadPdf(file, signal);
       if (signal.aborted) return;
-      setDocument(accepted);
-      setStatusError('');
-      const url = new URL(window.location.href);
-      url.searchParams.set('document', accepted.document_id);
-      window.history.replaceState(window.history.state, '', url);
+      setSearch({ document: accepted.document_id }, { replace: true });
       form.reset();
-      startMonitoring(accepted.document_id);
+      selectDocument(accepted.document_id, accepted);
+      reloadCollection();
     } catch (error) {
       if (!signal.aborted) {
         setUploadError(
@@ -122,6 +244,34 @@ export default function DocumentUpload() {
     } finally {
       upload = undefined;
       if (!signal.aborted) setUploading(false);
+    }
+  }
+
+  async function replayFailure(failure: FailedDocument) {
+    if (replay || !failure.failure_notification_confirmed) return;
+    const request = new AbortController();
+    replay = request;
+    setReplaying(true);
+    setReplayError(false);
+    try {
+      const accepted = await replayDocument(failure, request.signal);
+      if (request.signal.aborted) return;
+      setDocument(accepted);
+      updateListedDocument(accepted);
+      startMonitoring(failure.document_id, true);
+    } catch (error) {
+      if (request.signal.aborted) return;
+      if (error instanceof DocumentApiError && error.status === 409) {
+        setDocument(undefined);
+        startMonitoring(failure.document_id);
+      } else {
+        setReplayError(true);
+      }
+    } finally {
+      if (!request.signal.aborted) {
+        replay = undefined;
+        setReplaying(false);
+      }
     }
   }
 
@@ -160,7 +310,7 @@ export default function DocumentUpload() {
         </Show>
       </form>
 
-      <div aria-live="polite">
+      <div aria-live="polite" tabindex={-1} ref={statusView}>
         <Show when={document()}>
           {(current) => (
             <section
@@ -173,19 +323,46 @@ export default function DocumentUpload() {
               <h2 class="mt-1 break-words text-lg font-semibold">
                 {current().filename || 'Uploaded PDF'}
               </h2>
-              <DocumentOutcome document={current()} />
+              <DocumentOutcome
+                document={current()}
+                replaying={replaying()}
+                replayError={replayError()}
+                onReplay={replayFailure}
+                onCheckStatus={startMonitoring}
+              />
             </section>
           )}
         </Show>
         <Show when={statusError()}>
           <p class="mt-4 text-sm text-red-700">{statusError()}</p>
         </Show>
+        <Show when={selectedId() && !document() && !statusError()}>
+          <p class="mt-4 text-sm text-slate-700">Checking processing status…</p>
+        </Show>
       </div>
+      <DocumentCollection
+        page={page()}
+        loading={loadingCollection()}
+        loadError={collectionError()}
+        onLoadMore={() => void loadPage(page().next_cursor)}
+        onSelect={focusSelection}
+      />
     </>
   );
 }
 
-function DocumentOutcome(props: { document: DocumentStatus }) {
+function DocumentOutcome(props: {
+  document: DocumentStatus;
+  replaying: boolean;
+  replayError: boolean;
+  onReplay: (document: FailedDocument) => void;
+  onCheckStatus: (id: string) => void;
+}) {
+  const failure = () => {
+    const current = props.document;
+    return current.status === 'failed' ? current : undefined;
+  };
+
   function description() {
     const document = props.document;
     switch (document.status) {
@@ -198,10 +375,7 @@ function DocumentOutcome(props: { document: DocumentStatus }) {
       case 'completed':
         return `${document.page_count} ${document.page_count === 1 ? 'page' : 'pages'} extracted`;
       case 'failed':
-        return (
-          failureMessages.get(document.error_code) ??
-          'Processing failed after several attempts. Upload the PDF again to retry.'
-        );
+        return failureMessages.get(document.error_code) ?? 'Processing failed.';
     }
   }
 
@@ -212,9 +386,49 @@ function DocumentOutcome(props: { document: DocumentStatus }) {
         <a
           class="mt-4 inline-block text-sm font-semibold text-sky-800 underline"
           href={getExtractionUrl(props.document.document_id)}
+          rel="external"
         >
           Open extraction JSON
         </a>
+      </Show>
+      <Show when={failure()}>
+        {(failed) => (
+          <div class="mt-3 text-sm text-slate-700">
+            <p>{failed().attempts} {failed().attempts === 1 ? 'attempt' : 'attempts'}</p>
+            <Show when={failed().error_code === 'invalid' || failed().error_code === 'password_required'}>
+              <p class="mt-2">Replaying this PDF will likely fail again.</p>
+            </Show>
+            <Show
+              when={failed().failure_notification_confirmed}
+              fallback={
+                <>
+                  <p class="mt-2">Waiting for the failure notification to be confirmed.</p>
+                  <button
+                    class="mt-3 font-semibold text-sky-800 underline"
+                    type="button"
+                    onClick={() => props.onCheckStatus(failed().document_id)}
+                  >
+                    Check status again
+                  </button>
+                </>
+              }
+            >
+              <button
+                class="mt-3 rounded-lg bg-slate-900 px-4 py-2 font-semibold text-white hover:bg-slate-700 disabled:opacity-50"
+                type="button"
+                disabled={props.replaying}
+                onClick={() => props.onReplay(failed())}
+              >
+                {props.replaying ? 'Submitting replay…' : 'Replay extraction'}
+              </button>
+            </Show>
+            <Show when={props.replayError}>
+              <p role="alert" class="mt-2 text-red-700">
+                Could not replay extraction. Try again.
+              </p>
+            </Show>
+          </div>
+        )}
       </Show>
     </>
   );

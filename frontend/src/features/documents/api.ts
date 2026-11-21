@@ -1,7 +1,7 @@
 const documentsPath = '/api/documents';
 const documentIdPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
-export type DocumentStatus = {
+export type DocumentSummary = {
   document_id: string;
   filename: string | null;
   attempts: number;
@@ -10,6 +10,18 @@ export type DocumentStatus = {
   | { status: 'completed'; page_count: number }
   | { status: 'failed'; error_code: string }
 );
+
+export type DocumentStatus =
+  | Exclude<DocumentSummary, { status: 'failed' }>
+  | (Extract<DocumentSummary, { status: 'failed' }> & {
+      failure_token: string;
+      failure_notification_confirmed: boolean;
+    });
+
+export type DocumentPage = {
+  items: DocumentSummary[];
+  next_cursor: string | null;
+};
 
 export class DocumentApiError extends Error {
   constructor(
@@ -28,7 +40,7 @@ export function getExtractionUrl(id: string): string {
   return `${documentsPath}/${encodeURIComponent(id)}/extraction`;
 }
 
-function parseStatus(value: unknown): DocumentStatus {
+function parseSummary(value: unknown): DocumentSummary {
   if (
     typeof value === 'object' &&
     value !== null &&
@@ -67,11 +79,18 @@ function parseStatus(value: unknown): DocumentStatus {
   throw new Error('The server returned an invalid document status.');
 }
 
-async function requestStatus(
+function parseAcceptance(value: unknown) {
+  const summary = parseSummary(value);
+  if (summary.status !== 'pending')
+    throw new Error('The server returned an invalid processing confirmation.');
+  return summary;
+}
+
+async function request(
   path: string,
   init: RequestInit,
   signal: AbortSignal,
-) {
+): Promise<unknown> {
   const response = await fetch(path, {
     ...init,
     signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
@@ -89,25 +108,74 @@ async function requestStatus(
       response.status,
     );
   }
-  return parseStatus(value);
+  return value;
 }
 
-export function uploadPdf(
+export async function listDocuments(
+  cursor: string | null,
+  signal: AbortSignal,
+): Promise<DocumentPage> {
+  const query = cursor === null ? '' : `?cursor=${encodeURIComponent(cursor)}`;
+  const value = await request(`${documentsPath}${query}`, {}, signal);
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'items' in value &&
+    Array.isArray(value.items) &&
+    'next_cursor' in value &&
+    (value.next_cursor === null ||
+      (typeof value.next_cursor === 'string' && value.next_cursor.length > 0))
+  ) {
+    return { items: value.items.map(parseSummary), next_cursor: value.next_cursor };
+  }
+  throw new Error('The server returned an invalid document page.');
+}
+
+export async function uploadPdf(
   file: File,
   signal: AbortSignal,
-): Promise<DocumentStatus> {
+) {
   const body = new FormData();
   body.append('file', file);
-  return requestStatus(documentsPath, { method: 'POST', body }, signal);
+  return parseAcceptance(await request(documentsPath, { method: 'POST', body }, signal));
 }
 
-export function getStatus(
+export async function getStatus(
   id: string,
   signal: AbortSignal,
 ): Promise<DocumentStatus> {
-  return requestStatus(
-    `${documentsPath}/${encodeURIComponent(id)}`,
-    {},
+  const value = await request(`${documentsPath}/${encodeURIComponent(id)}`, {}, signal);
+  const summary = parseSummary(value);
+  if (summary.status !== 'failed') return summary;
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'failure_token' in value &&
+    typeof value.failure_token === 'string' &&
+    isDocumentId(value.failure_token) &&
+    'failure_notification_confirmed' in value &&
+    typeof value.failure_notification_confirmed === 'boolean'
+  ) {
+    return {
+      ...summary,
+      failure_token: value.failure_token,
+      failure_notification_confirmed: value.failure_notification_confirmed,
+    };
+  }
+  throw new Error('The server returned invalid failure details.');
+}
+
+export async function replayDocument(
+  failure: Extract<DocumentStatus, { status: 'failed' }>,
+  signal: AbortSignal,
+) {
+  return parseAcceptance(await request(
+    `${documentsPath}/${encodeURIComponent(failure.document_id)}/replay`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ failure_token: failure.failure_token }),
+    },
     signal,
-  );
+  ));
 }

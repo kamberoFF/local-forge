@@ -36,6 +36,22 @@ The worker retries transient failures up to three total attempts, with 2 and 4 s
 
 Set the PostgreSQL, MinIO, and RabbitMQ credentials in the [root environment file](../.env.example). `POSTGRES_HOST`, `MINIO_HOST`, and `RABBITMQ_HOST` default to `127.0.0.1`. Set `MINIO_SECURE=true` for an HTTPS endpoint or `RABBITMQ_VHOST` for a custom virtual host. Workers connected to one RabbitMQ virtual host must use the same document database and MinIO bucket.
 
+## Document collection and replay
+
+`GET /api/documents` returns confirmed document summaries newest first. Older uploads without a recorded upload time follow dated uploads. The default page size is 25 and the maximum is 100. Pass the returned `next_cursor` as the next request's `cursor`. A null cursor marks the last page.
+
+For failed documents, the status response includes `failure_token` and `failure_notification_confirmed`. Once the notification is confirmed, send the token in a JSON body to `POST /api/documents/{document_id}/replay`. A successful replay returns `202` and the existing status URL in `Location`. Continue polling that URL. A `409` means the failure is currently ineligible or its token is stale. Check the document's current status before retrying.
+
+## Stored originals audit
+
+From `backend/`, use the existing PostgreSQL and MinIO environment settings to run the audit.
+
+```powershell
+uv run --locked --env-file ../.env python -m audit_originals
+```
+
+The audit lists one canonical PDF key per line when the object has no matching document row. Pending upload reservations protect their originals. An empty or absent bucket produces no output. The audit leaves objects and document rows intact. On an incomplete scan, it exits nonzero and reports the failure on standard error. Treat any keys printed during that run as partial results.
+
 ## Synchronous PDF extraction
 
 `POST /api/documents/extract` accepts one PDF in the multipart field `file`.
