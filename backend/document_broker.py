@@ -1,7 +1,17 @@
 import aio_pika
-from aio_pika.abc import AbstractChannel, AbstractConnection
+from aio_pika.abc import AbstractChannel, AbstractConnection, TimeoutType
 
 from document_settings import BrokerSettings
+
+
+class _BrokerConnection(aio_pika.Connection):
+    async def connect(self, timeout: TimeoutType = None) -> None:
+        try:
+            await super().connect(timeout=timeout)
+        except BaseException:
+            # A failed handshake never reaches the caller's connection context.
+            await self.close()
+            raise
 
 
 async def connect_broker(settings: BrokerSettings) -> AbstractConnection:
@@ -13,6 +23,7 @@ async def connect_broker(settings: BrokerSettings) -> AbstractConnection:
         password=settings.rabbitmq_password.get_secret_value(),
         heartbeat=30,
         timeout=10,
+        connection_class=_BrokerConnection,
     )
 
 

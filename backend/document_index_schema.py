@@ -107,11 +107,16 @@ class IndexJob(Base):
     chunking_revision: Mapped[int | None]
 
 
-class _Vector768(UserDefinedType[tuple[float, ...]]):
+class Vector(UserDefinedType[tuple[float, ...]]):
     cache_ok = True
 
+    def __init__(self, dimensions: int | str | None = None) -> None:
+        self.dimensions = None if dimensions is None else int(dimensions)
+
     def get_col_spec(self, **kw) -> str:
-        return "vector(768)"
+        if self.dimensions is None:
+            return "vector"
+        return f"vector({self.dimensions})"
 
     def bind_expression(self, bindvalue):
         return cast(bindvalue, self)
@@ -168,4 +173,4 @@ class StoredChunk(Base):
     start_offset: Mapped[int]
     end_offset: Mapped[int]
     chunk_text: Mapped[str] = mapped_column(Text)
-    embedding: Mapped[tuple[float, ...]] = mapped_column(_Vector768())
+    embedding: Mapped[tuple[float, ...]] = mapped_column(Vector(768))

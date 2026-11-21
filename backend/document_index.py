@@ -75,7 +75,10 @@ def main() -> int:
     try:
         engine = create_engine(
             DatabaseSettings().database_url,
-            connect_args={"connect_timeout": 3},
+            connect_args={
+                "connect_timeout": 3,
+                "options": "-c statement_timeout=5000 -c lock_timeout=3000",
+            },
             hide_parameters=True,
         )
         try:
