@@ -52,7 +52,7 @@ Elapsed time is the difference between PostgreSQL's commit timestamps for the co
 
 ## Recorded environment
 
-- Windows 11 Pro N build `26300`, AMD Ryzen 7 7735HS with 8 cores and 16 logical processors, 16 GB RAM, and NVIDIA GeForce RTX 4050 Laptop GPU with 6 GB VRAM and driver `616.92`. Three CPU samples before the baseline ranged from 26.5% to 60.9%. Trials alternated cold and warm for each size.
+- Windows 11 Pro N build `26300`, AMD Ryzen 7 7735HS with 8 cores and 16 logical processors, 16 GB RAM, and NVIDIA GeForce RTX 4050 Laptop GPU with 6 GB VRAM and driver `616.92`. Three CPU samples before the baseline ranged from 3.6% to 4.0%. Trials alternated cold and warm for each size.
 - Docker Desktop `4.99.0`, Engine `29.9.3`, and a Linux VM with 16 logical CPUs and 7.36 GiB memory. PostgreSQL `17.12`, pgvector `0.8.7`, RabbitMQ `4.2.9`, and MinIO `RELEASE.2025-10-15T17-29-55Z`.
 - Native Python `3.14.6` and PyMuPDF `2.1`. One document per indexing worker, with batches of at most 16 chunks, 60-second per-request deadlines, and default extraction limits.
 - Native Ollama `0.40.16` with cloud features disabled. `embeddinggemma:300m` used manifest digest `85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1` and 768 dimensions. The runner logged 25 of 25 layers on the RTX 4050 via Vulkan, and `/api/ps` reported 676,205,690 bytes for both model size and VRAM size in each trial.
@@ -63,12 +63,12 @@ One cold and one warm trial ran at each size. All six committed the expected chu
 
 | Pages | Model | Extraction commit (UTC) | Chunks | Elapsed (s) | Chunks/s | Worker peak (bytes) | Attempts |
 | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 | cold | 13:51:04.308109 | 3 | 5.643427 | 0.532 | 103,559,168 | 1 |
-| 1 | warm | 13:51:16.707995 | 3 | 0.282332 | 10.626 | 103,923,712 | 1 |
-| 25 | cold | 13:51:23.720887 | 72 | 4.835326 | 14.890 | 107,667,456 | 1 |
-| 25 | warm | 13:51:36.744530 | 72 | 2.535021 | 28.402 | 107,671,552 | 1 |
-| 200 | cold | 13:52:05.330954 | 597 | 20.220336 | 29.525 | 128,487,424 | 1 |
-| 200 | warm | 13:52:47.870890 | 597 | 15.168480 | 39.358 | 128,929,792 | 1 |
+| 1 | cold | 14:04:50.951522 | 3 | 3.180183 | 0.943 | 111,861,760 | 1 |
+| 1 | warm | 14:04:58.576620 | 3 | 0.709443 | 4.229 | 103,796,736 | 1 |
+| 25 | cold | 14:05:04.494792 | 72 | 4.101342 | 17.555 | 107,335,680 | 1 |
+| 25 | warm | 14:05:13.925249 | 72 | 1.486171 | 48.447 | 107,536,384 | 1 |
+| 200 | cold | 14:05:28.810812 | 597 | 14.408315 | 41.434 | 128,860,160 | 1 |
+| 200 | warm | 14:05:56.652653 | 597 | 12.311379 | 48.492 | 129,286,144 | 1 |
 
 | Pages | PDF bytes | Extracted UTF-8 bytes | Fixture SHA-256 |
 | ---: | ---: | ---: | --- |
@@ -76,4 +76,4 @@ One cold and one warm trial ran at each size. All six committed the expected chu
 | 25 | 169,248 | 54,110 | `8ba6cfbcacbba75aa90930151e952e5deb28686c71834073db982b5609839682` |
 | 200 | 1,335,107 | 448,560 | `ee8789d2c2921c4752f15bb379a4126f6dfbccac2e7de29696b0761c7ac108b7` |
 
-The real-model smoke test and all nine upload, recovery, and baseline cases passed. The failure-injection cases exhausted three attempts during the Ollama outage, completed one operator retry after RabbitMQ restarted, and recovered one interrupted worker claim on its second attempt. An earlier outage check stalled in the Windows service launcher while waiting for inherited output pipes. The full rerun used temporary files for control command output and completed successfully.
+The real-model smoke test and all nine upload, recovery, and baseline cases passed. The smoke test and all six timing trials passed again with the updated lease checks. The failure-injection cases exhausted three attempts during the Ollama outage, completed one operator retry after RabbitMQ restarted, and recovered one interrupted worker claim on its second attempt. An earlier outage check stalled in the Windows service launcher while waiting for inherited output pipes. The full rerun used temporary files for control command output and completed successfully.

@@ -66,11 +66,13 @@ async def _process_document(
             return
         if chunks:
             await embeddings.verify_model()
-        compatible = await asyncio.to_thread(store.prepare_contract, message, digest)
-        if compatible is None:
-            return
-        if not compatible:
-            raise _IndexingFailure("indexing_model_contract_mismatch")
+            compatible = await asyncio.to_thread(
+                store.prepare_contract, message, digest
+            )
+            if compatible is None:
+                return
+            if not compatible:
+                raise _IndexingFailure("indexing_model_contract_mismatch")
 
         vectors: list[tuple[float, ...]] = []
         for start in range(0, len(chunks), MAX_EMBEDDING_BATCH_SIZE):

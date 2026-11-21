@@ -1,10 +1,11 @@
 import asyncio
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from uuid import uuid4
 
 import aio_pika
@@ -451,8 +452,18 @@ def test_blank_page_indexes_without_requests_and_pins_database_contract(
         assert chunks == []
         assert job.embedding_digest == embedding_settings.expected_digest
 
-        second_document, dispatch_id = _schedule(index_database, "Conflicting pin")
         other_settings = OllamaEmbeddingSettings(expected_digest="b" * 64)
+        second_blank, _ = _schedule(index_database, "  ")
+        async with _running_worker(other_settings, no_requests):
+            blank, chunks = await _wait_for_index(
+                index_database, second_blank, "indexed"
+            )
+        assert blank.chunk_count == 0
+        assert chunks == []
+        assert blank.embedding_model == job.embedding_model == EMBEDDING_MODEL
+        assert blank.embedding_digest == job.embedding_digest
+
+        second_document, dispatch_id = _schedule(index_database, "Conflicting pin")
 
         async def respond(request):
             requests.append(request.method)
@@ -646,3 +657,58 @@ def test_publication_expiring_after_lock_rolls_back_the_result(index_database):
     assert job.dispatch_id == dispatch_id
     assert job.chunk_count is None
     assert persisted_chunks == []
+
+
+@pytest.mark.parametrize("operation", ["renew", "fail"])
+def test_mutation_blocked_until_lease_expiry_keeps_the_original_claim(
+    index_database, operation
+):
+    document_id, dispatch_id = _schedule(index_database, "Blocked indexing job")
+    store = IndexStore(DatabaseSettings())
+    message = JobMessage(document_id=document_id, dispatch_id=dispatch_id)
+    assert store.claim(message, timedelta(seconds=2))
+    original, _ = _read_index(index_database, document_id)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with index_database.begin() as barrier:
+            # SHARE permits SELECT FOR UPDATE and blocks the subsequent UPDATE.
+            barrier.exec_driver_sql("LOCK TABLE document_index_jobs IN SHARE MODE")
+            if operation == "renew":
+                update_job = executor.submit(
+                    store.renew, message, timedelta(seconds=30)
+                )
+            else:
+                update_job = executor.submit(
+                    store.fail, message, "embedding_unavailable", retryable=True
+                )
+
+            deadline = monotonic() + 2
+            while not barrier.scalar(
+                text(
+                    "SELECT EXISTS (SELECT FROM pg_locks "
+                    "WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+                    "AND relation = 'document_index_jobs'::regclass "
+                    "AND mode = 'RowExclusiveLock' AND NOT granted)"
+                )
+            ):
+                assert not update_job.done(), "Index job update did not reach the lock"
+                assert monotonic() < deadline, "Index job update did not block"
+                sleep(0.02)
+
+            barrier.execute(
+                text("SELECT pg_sleep_until(:lease_expires_at)"),
+                {"lease_expires_at": original.lease_expires_at},
+            )
+
+        assert not update_job.result(timeout=5)
+
+    job, chunks = _read_index(index_database, document_id)
+    assert job.status == "processing"
+    assert job.dispatch_id == dispatch_id
+    assert job.lease_expires_at == original.lease_expires_at
+    assert job.error_code is None
+    assert chunks == []
+    assert store.recover_expired() == message
+    recovered, _ = _read_index(index_database, document_id)
+    assert recovered.status == "pending"
+    assert recovered.dispatch_id != dispatch_id

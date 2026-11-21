@@ -34,6 +34,8 @@ Remove-Item Env:OLLAMA_RUN_EMBEDDING_SMOKE
 
 Open the client with `async with OllamaEmbeddings() as embeddings` and call `embed_batch` with up to 16 chunk texts. Before publishing a nonempty result, call `verify_model` again. Keep the same model digest for the lifetime of an index.
 
+The worker makes zero Ollama requests for a document with no extracted text. The indexed job records zero chunks and uses the database's existing model and digest. If the database has no model contract, publishing the blank job pins the configured deployment digest in the same transaction.
+
 ## Asynchronous PDF processing
 
 Send `POST /api/documents` with one PDF in the multipart field `file`.

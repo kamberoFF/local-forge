@@ -354,3 +354,43 @@ def test_database_connection_error_omits_credentials(index_database):
     assert result.returncode != 0
     assert result.stdout == ""
     assert result.stderr == "Could not access the indexing job in PostgreSQL.\n"
+
+
+@pytest.mark.parametrize("blocked_by", ["row_lock", "slow_statement"])
+def test_retry_has_database_deadlines(index_database, blocked_by):
+    with index_database.begin() as connection:
+        document_id, failure_token = _save_failed_job(connection)
+
+    with index_database.begin() as barrier:
+        if blocked_by == "row_lock":
+            barrier.execute(
+                select(IndexJob.document_id)
+                .where(IndexJob.document_id == document_id)
+                .with_for_update()
+            )
+            failed = _cli("retry", document_id, "--failure-token", failure_token)
+        else:
+            barrier.exec_driver_sql(
+                """
+                CREATE FUNCTION slow_index_retry() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM pg_sleep(6);
+                    RETURN NEW;
+                END;
+                $$
+                """
+            )
+            barrier.exec_driver_sql(
+                "CREATE TRIGGER slow_index_retry BEFORE UPDATE ON document_index_jobs "
+                "FOR EACH ROW EXECUTE FUNCTION slow_index_retry()"
+            )
+
+    if blocked_by == "slow_statement":
+        failed = _cli("retry", document_id, "--failure-token", failure_token)
+
+    assert failed.returncode == 1
+    assert failed.stdout == ""
+    assert failed.stderr == "Could not access the indexing job in PostgreSQL.\n"
+    current = _cli("status", document_id)
+    assert current.returncode == 0, current.stderr
+    assert json.loads(current.stdout)["failure_token"] == str(failure_token)

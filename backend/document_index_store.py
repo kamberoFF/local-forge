@@ -22,7 +22,7 @@ def _database_time(session: Session) -> datetime:
 
 def _live_job(
     session: Session, message: JobMessage
-) -> tuple[IndexJob, datetime] | None:
+) -> tuple[IndexJob, datetime, datetime] | None:
     job = session.scalar(
         select(IndexJob)
         .where(
@@ -34,8 +34,31 @@ def _live_job(
     )
     if job is None or job.lease_expires_at is None:
         return None
+    expires_at = job.lease_expires_at
     now = _database_time(session)
-    return (job, now) if job.lease_expires_at > now else None
+    return (job, now, expires_at) if expires_at > now else None
+
+
+def _flush_with_live_lease(session: Session, expires_at: datetime) -> bool:
+    session.flush()
+    # A blocked write can outlive the original lease.
+    if expires_at <= _database_time(session):
+        session.rollback()
+        return False
+    return True
+
+
+def _get_or_create_contract(session: Session, digest: str) -> IndexContract:
+    session.execute(
+        postgres_insert(IndexContract)
+        .values(
+            singleton=True,
+            embedding_model=EMBEDDING_MODEL,
+            embedding_digest=digest,
+        )
+        .on_conflict_do_nothing(index_elements=[IndexContract.singleton])
+    )
+    return session.get_one(IndexContract, True)
 
 
 def _record_failure(
@@ -103,9 +126,9 @@ class IndexStore:
             live = _live_job(session, message)
             if live is None:
                 return False
-            job, now = live
+            job, now, expires_at = live
             job.lease_expires_at = now + lease
-            return True
+            return _flush_with_live_lease(session, expires_at)
 
     def prepare_contract(self, message: JobMessage, digest: str) -> bool | None:
         """Return None if the claim expired, or whether the database uses this model."""
@@ -113,18 +136,9 @@ class IndexStore:
             live = _live_job(session, message)
             if live is None:
                 return None
-            job, _ = live
-            session.execute(
-                postgres_insert(IndexContract)
-                .values(
-                    singleton=True,
-                    embedding_model=EMBEDDING_MODEL,
-                    embedding_digest=digest,
-                )
-                .on_conflict_do_nothing(index_elements=[IndexContract.singleton])
-            )
-            contract = session.get_one(IndexContract, True)
-            if job.lease_expires_at <= _database_time(session):
+            _, _, expires_at = live
+            contract = _get_or_create_contract(session, digest)
+            if expires_at <= _database_time(session):
                 session.rollback()
                 return None
             return (contract.embedding_model, contract.embedding_digest) == (
@@ -143,8 +157,11 @@ class IndexStore:
             live = _live_job(session, message)
             if live is None:
                 return False
-            job, _ = live
-            expires_at = job.lease_expires_at
+            job, _, expires_at = live
+            model = EMBEDDING_MODEL
+            if not chunks:
+                contract = _get_or_create_contract(session, digest)
+                model, digest = contract.embedding_model, contract.embedding_digest
             for start in range(0, len(chunks), MAX_EMBEDDING_BATCH_SIZE):
                 end = start + MAX_EMBEDDING_BATCH_SIZE
                 session.execute(
@@ -167,24 +184,19 @@ class IndexStore:
             job.status = IndexStatus.INDEXED
             job.lease_expires_at = None
             job.chunk_count = len(chunks)
-            job.embedding_model = EMBEDDING_MODEL
+            job.embedding_model = model
             job.embedding_digest = digest
             job.chunking_revision = CHUNKING_REVISION
-            session.flush()
-            # A large result or a blocked write can outlive the lease.
-            if expires_at <= _database_time(session):
-                session.rollback()
-                return False
-            return True
+            return _flush_with_live_lease(session, expires_at)
 
     def fail(self, message: JobMessage, error_code: str, *, retryable: bool) -> bool:
         with self._sessions.begin() as session:
             live = _live_job(session, message)
             if live is None:
                 return False
-            job, now = live
+            job, now, expires_at = live
             _record_failure(job, error_code, retryable, now)
-            return True
+            return _flush_with_live_lease(session, expires_at)
 
     def recover_expired(self) -> JobMessage | None:
         with self._sessions.begin() as session:
