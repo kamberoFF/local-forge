@@ -1,9 +1,15 @@
 from fastapi import FastAPI
 
 from chat import router as chat_router
+from document_settings import DocumentSettings
+from documents import create_documents_router
+from ingestion import create_ingestion_router
 
 app = FastAPI(title="Local Forge")
 app.include_router(chat_router)
+document_settings = DocumentSettings()
+app.include_router(create_documents_router(document_settings))
+app.include_router(create_ingestion_router(document_settings))
 
 
 @app.get("/health")

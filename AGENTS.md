@@ -161,6 +161,8 @@ After making changes:
 
 ## Scope Management
 
+For milestone planning, read `docs/ROADMAP.md` and verify the current milestone against the repository and its tests. Update the roadmap when the acceptance criteria are verified.
+
 The complete architecture is a long-term target.
 
 Implement functionality incrementally.

@@ -1,6 +1,6 @@
 # Local Forge
 
-Local Forge is a self-hosted document intelligence platform. This development milestone includes the SolidJS frontend, PostgreSQL with pgvector, and a FastAPI endpoint that streams local chat replies from Ollama.
+Local Forge is a self-hosted document intelligence platform with asynchronous PDF processing and a FastAPI endpoint that streams local chat replies from Ollama. See the [roadmap](docs/ROADMAP.md) for milestone status and architecture decisions.
 
 ## Start local development
 
@@ -42,6 +42,47 @@ Install Docker Desktop with Compose, uv, and Bun. uv uses the Python 3.14 versio
    ```
 
    Vite prints the frontend URL, usually `http://localhost:3000`.
+
+## Run PDF processing
+
+Set `POSTGRES_PASSWORD`, `MINIO_PASSWORD` (at least eight characters), and `RABBITMQ_PASSWORD` in the root `.env`. See [the environment template](.env.example). From the repository root, start just the ingestion services.
+
+```powershell
+docker compose -f compose.yaml -f compose.ingestion.yaml up -d --wait postgres-pgvector minio rabbitmq
+```
+
+The first start builds the pinned MinIO Community Edition source release. The development services bind to loopback and use named volumes. Ollama is optional for PDF processing. [MinIO release](https://github.com/minio/minio/releases/tag/RELEASE.2025-10-15T17-29-55Z)
+
+From `backend/`, apply the schema and start the API.
+
+```powershell
+uv sync --locked
+uv run --locked --env-file ../.env alembic upgrade head
+uv run --locked --env-file ../.env fastapi dev
+```
+
+From `backend/` in a separate terminal, start the worker.
+
+```powershell
+uv run --locked --env-file ../.env python -m document_worker
+```
+
+Start the frontend and upload a PDF on the home route. Keep the resulting URL to revisit that document's status. Vite proxies `/api` to FastAPI. Set `VITE_API_PROXY_TARGET` before starting Vite if FastAPI uses a different address. For a static deployment, route `/api` to FastAPI on the frontend's origin.
+
+Run integration tests against a dedicated Compose project with its own volumes and ports. From the repository root, create an ignored `integration.env` from `.env.example` and set independent passwords and host ports. Keep development workers connected to the development stack.
+
+```powershell
+docker compose -p local-forge-integration --env-file integration.env -f compose.yaml -f compose.ingestion.yaml up -d --wait postgres-pgvector minio rabbitmq
+```
+
+From `backend/`, apply the migration and run the integration test. The test starts its own Python worker.
+
+```powershell
+uv run --locked --env-file ../integration.env alembic upgrade head
+$env:DOCUMENTS_RUN_INTEGRATION = '1'
+uv run --locked --env-file ../integration.env pytest tests/test_ingestion_integration.py
+Remove-Item Env:DOCUMENTS_RUN_INTEGRATION
+```
 
 ## Verify the services
 
