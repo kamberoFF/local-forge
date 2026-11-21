@@ -94,6 +94,33 @@ uv run --locked --env-file ../integration.env pytest tests/test_document_index_s
 Remove-Item Env:DOCUMENTS_RUN_INDEX_SCHEMA_INTEGRATION
 ```
 
+The indexing worker tests use the same isolated PostgreSQL and RabbitMQ services and a test embedding endpoint. Stop any other indexing workers connected to the test virtual host before running them.
+
+```powershell
+$env:DOCUMENTS_RUN_INDEX_WORKER_INTEGRATION = '1'
+uv run --locked --env-file ../integration.env pytest tests/test_document_index_worker_integration.py
+Remove-Item Env:DOCUMENTS_RUN_INDEX_WORKER_INTEGRATION
+```
+
+## Run document indexing
+
+Start the PDF processing services, apply the migration, and start the extraction worker. From the repository root, start Ollama and pull the embedding model.
+
+```powershell
+docker compose up -d --wait ollama-inference
+docker compose exec ollama-inference ollama pull embeddinggemma:300m
+```
+
+The Compose service disables Ollama cloud features. If you use a native Ollama server, set `OLLAMA_NO_CLOUD=1` before starting the server and run `ollama pull embeddinggemma:300m`. If Ollama uses a custom port, set `OLLAMA_EMBEDDING_BASE_URL` in `.env` to its loopback origin. Use the same pinned model digest for every indexing worker connected to the database. See [local embedding settings](backend/README.md#environment-variables).
+
+From `backend/` in another terminal, start the indexing worker.
+
+```powershell
+uv run --locked --env-file ../.env python -m document_index_worker
+```
+
+The worker uses PostgreSQL for job state and the durable RabbitMQ queue `local-forge.documents.index` for delivery. Point all indexing workers on a RabbitMQ virtual host at the same PostgreSQL database. The worker processes one document at a time and logs document IDs, dispatch IDs, and failure codes.
+
 ## Verify the services
 
 From the repository root, check pgvector and the model.
