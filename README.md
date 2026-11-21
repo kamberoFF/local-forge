@@ -53,6 +53,8 @@ docker compose -f compose.yaml -f compose.ingestion.yaml up -d --wait postgres-p
 
 The first start builds the pinned MinIO Community Edition source release. The development services bind to loopback and use named volumes. Ollama is optional for PDF processing. [MinIO release](https://github.com/minio/minio/releases/tag/RELEASE.2025-10-15T17-29-55Z)
 
+When upgrading from an older release, stop the extraction worker before applying the migration. The migration enables pgvector on existing development volumes and schedules every completed extraction. Start the updated worker afterward so new completions schedule indexing in the same transaction.
+
 From `backend/`, apply the schema and start the API.
 
 ```powershell
@@ -84,6 +86,14 @@ uv run --locked --env-file ../integration.env pytest tests/test_ingestion_integr
 Remove-Item Env:DOCUMENTS_RUN_INTEGRATION
 ```
 
+The PostgreSQL migration tests use temporary databases and need a test role that can create databases and enable pgvector.
+
+```powershell
+$env:DOCUMENTS_RUN_INDEX_SCHEMA_INTEGRATION = '1'
+uv run --locked --env-file ../integration.env pytest tests/test_document_index_schema_integration.py
+Remove-Item Env:DOCUMENTS_RUN_INDEX_SCHEMA_INTEGRATION
+```
+
 ## Verify the services
 
 From the repository root, check pgvector and the model.
@@ -93,7 +103,7 @@ docker compose exec -T postgres-pgvector sh -c 'exec psql -v ON_ERROR_STOP=1 -U 
 docker compose exec ollama-inference ollama list
 ```
 
-The query prints `[1,2,3]`. The root `compose.yaml` mounts `docker/postgres/initdb/001-enable-pgvector.sql`, which PostgreSQL runs on a fresh volume. To enable pgvector in an existing development database, replace the select statement with `CREATE EXTENSION IF NOT EXISTS vector;`.
+The query prints `[1,2,3]`. The root `compose.yaml` mounts `docker/postgres/initdb/001-enable-pgvector.sql`, which PostgreSQL runs on a fresh volume. The indexing migration enables it on an existing development volume.
 
 With FastAPI running, check its health and send a chat prompt. The response prints `delta` events as text arrives and ends with a `done` event.
 
