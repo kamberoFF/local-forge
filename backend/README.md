@@ -58,6 +58,24 @@ Set the PostgreSQL, MinIO, and RabbitMQ credentials in the [root environment fil
 
 For failed documents, the status response includes `failure_token` and `failure_notification_confirmed`. Once the notification is confirmed, send the token in a JSON body to `POST /api/documents/{document_id}/replay`. A successful replay returns `202` and the existing status URL in `Location`. Continue polling that URL. A `409` means the failure is currently ineligible or its token is stale. Check the document's current status before retrying.
 
+## Check indexing status and retry failures
+
+From `backend/`, set `$documentId` to the document UUID and run the status command with your PostgreSQL environment settings.
+
+```powershell
+uv run --locked --env-file ../.env python -m document_index status $documentId
+```
+
+The JSON response includes `document_id`, `status`, `attempts`, and `chunk_count`. A job can be `pending`, `processing`, `indexed`, or `failed`. The chunk count is `null` before publication and `0` for an indexed document with no text.
+
+For a failed job, the response also includes `error_code` and `failure_token`. Set `$failureToken` to that token to schedule a fresh attempt.
+
+```powershell
+uv run --locked --env-file ../.env python -m document_index retry $documentId --failure-token $failureToken
+```
+
+A successful retry returns a `pending` summary with zero attempts. You can schedule a retry during a RabbitMQ outage. The worker dispatches the pending job when it reconnects. Both commands exit nonzero and report errors on standard error. If a retry is rejected, run `status` again to see the current state and token.
+
 ## Stored originals audit
 
 From `backend/`, use the existing PostgreSQL and MinIO environment settings to run the audit.
