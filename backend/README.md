@@ -18,6 +18,22 @@ FastAPI returns HTTP 422 for an invalid prompt and HTTP 502 if Ollama fails befo
 
 `GET /health` checks that FastAPI is serving requests.
 
+## Local embeddings
+
+The embedding client uses `embeddinggemma:300m` on a loopback Ollama server. The Compose service disables Ollama cloud features. For a native Ollama server, set `OLLAMA_NO_CLOUD=1` and restart it before using the embedding client.
+
+For Compose, run `docker compose exec ollama-inference ollama pull embeddinggemma:300m` from the repository root. For a native server, run `ollama pull embeddinggemma:300m`.
+
+From `backend/`, run the live smoke test. It checks the installed digest, 768-dimensional vectors for representative text and 768-byte chunks, and rejection when input exceeds the model context.
+
+```powershell
+$env:OLLAMA_RUN_EMBEDDING_SMOKE = "1"
+uv run --locked pytest -q tests/test_ollama_embeddings_live.py
+Remove-Item Env:OLLAMA_RUN_EMBEDDING_SMOKE
+```
+
+Open the client with `async with OllamaEmbeddings() as embeddings` and call `embed_batch` with up to 16 chunk texts. Before publishing a nonempty result, call `verify_model` again. Keep the same model digest for the lifetime of an index.
+
 ## Asynchronous PDF processing
 
 Send `POST /api/documents` with one PDF in the multipart field `file`.
@@ -71,6 +87,9 @@ The endpoint returns `413` for oversized uploads and `415` for non-PDF content. 
 | `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Base URL for the local Ollama API |
 | `OLLAMA_MODEL` | `qwen3:4b` | Installed Ollama model to use for chat |
 | `OLLAMA_READ_TIMEOUT` | `120` | Maximum idle read time in seconds, including the wait for the first response |
+| `OLLAMA_EMBEDDING_BASE_URL` | `http://127.0.0.1:11434` | Loopback origin for the embedding API |
+| `OLLAMA_EMBEDDING_EXPECTED_DIGEST` | Pinned EmbeddingGemma manifest digest | Expected digest reported by `GET /api/tags` |
+| `OLLAMA_EMBEDDING_REQUEST_TIMEOUT` | `60` | Deadline for each Ollama embedding or digest request, in seconds |
 | `DOCUMENTS_LIMITS__MAX_UPLOAD_BYTES` | `10485760` (10 MiB) | Maximum PDF file size in bytes. The request body may include up to 64 KiB of additional multipart data. |
 | `DOCUMENTS_LIMITS__MAX_PAGES` | `200` | Maximum number of PDF pages |
 | `DOCUMENTS_LIMITS__MAX_OUTPUT_TEXT_BYTES` | `2097152` (2 MiB) | Maximum UTF-8 byte count for extracted text, metadata, and filename combined |
