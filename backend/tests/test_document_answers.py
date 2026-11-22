@@ -191,6 +191,7 @@ def test_ask_streams_complete_paragraphs_with_server_citations(retrieval, upstre
     assert "tools" not in payload
     assert 0 < payload["options"]["num_ctx"] <= 8192
     assert 0 < payload["options"]["num_predict"] <= 1024
+    assert "stop" not in payload["options"]
     system, user = payload["messages"]
     assert system["role"] == "system"
     assert user["role"] == "user"
@@ -232,6 +233,30 @@ def test_default_qwen_continues_directly_in_json_and_stops_on_abstention(
     assert payload["think"] is False
     assert payload["messages"][-1] == {"role": "assistant", "content": '{"type":'}
     assert "tools" not in payload
+
+
+def test_default_qwen_stops_at_standalone_reasoning_after_a_cited_paragraph(
+    retrieval, upstream, monkeypatch
+):
+    requests, responses = upstream
+    monkeypatch.delenv("OLLAMA_MODEL")
+    continuation = _PARAGRAPH.removeprefix('{"type":').rstrip()
+    stream = _UpstreamStream([_ollama_record(continuation, done=True)])
+    responses.append(httpx.Response(200, stream=stream))
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/documents/ask", json={"question": "What is the storage limit?"}
+        )
+
+    assert [json.loads(line) for line in response.iter_lines()] == [
+        {"type": "paragraph", "text": "It holds 9 L.", "citations": [_CITATION]},
+        {"type": "done", "outcome": "answered"},
+    ]
+    assert stream.closed
+    (request,) = requests
+    payload = json.loads(request.content)
+    assert payload["options"]["stop"] == ["<|im_start|>", "<|im_end|>", "\n<think>"]
 
 
 @pytest.mark.parametrize("status", [302, 404, 500])
@@ -296,6 +321,7 @@ def test_ask_rejects_nonlocal_or_credentialed_origins(
             done=True,
         ),
         _ollama_record('{"type":"abstain"}', done=True),
+        _ollama_record("<think>provider secret", done=True),
         _ollama_record("provider secret" * 340, done=True),
         b"x" * 16385,
         (b" " * 4095 + b"\n") * 128,
