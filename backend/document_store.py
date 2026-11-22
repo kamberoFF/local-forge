@@ -42,20 +42,17 @@ class ReplayConflict(Exception):
     pass
 
 
-_COLLECTION_QUERY = (
-    select(
-        StoredDocument.document_id,
-        StoredDocument.filename,
-        StoredDocument.byte_size,
-        StoredDocument.status,
-        StoredDocument.attempts,
-        StoredDocument.page_count,
-        StoredDocument.error_code,
-        StoredDocument.uploaded_at,
-    )
-    .where(CONFIRMED_UPLOAD)
-    .order_by(*COLLECTION_ORDER)
-)
+_CONFIRMED_DOCUMENTS = select(
+    StoredDocument.document_id,
+    StoredDocument.filename,
+    StoredDocument.byte_size,
+    StoredDocument.status,
+    StoredDocument.attempts,
+    StoredDocument.page_count,
+    StoredDocument.error_code,
+    StoredDocument.uploaded_at,
+).where(CONFIRMED_UPLOAD)
+_COLLECTION_QUERY = _CONFIRMED_DOCUMENTS.order_by(*COLLECTION_ORDER)
 
 
 def _schedule_failure(
@@ -188,6 +185,13 @@ class DocumentStore:
                     failure_notification_confirmed=document.dispatch_at is None,
                 )
             return summary
+
+    def get_confirmed(self, document_id: UUID) -> DocumentSummary | None:
+        with self._sessions() as session:
+            row = session.execute(
+                _CONFIRMED_DOCUMENTS.where(StoredDocument.document_id == document_id)
+            ).one_or_none()
+            return DocumentSummary.model_validate(row) if row is not None else None
 
     def existing_document_ids(self, ids: tuple[UUID, ...]) -> set[UUID]:
         with self._sessions() as session:
