@@ -1,0 +1,221 @@
+import { captureArtifact, expectNoDiagnostics } from '@solidjs/diagnostics';
+import { cleanup, fireEvent, render, waitFor } from '@solidjs/testing-library';
+import { afterEach, expect, test, vi } from 'vitest';
+
+import App from '../../App';
+
+const documentId = '452f9921-9ca2-4faf-b803-ae31c8b81f18';
+const citation = {
+  chunk_id: '5ed8cf6c-cb72-4dae-a25d-333e70b4891c',
+  document_id: documentId,
+  filename: '<img src=x onerror=alert(1)>.pdf',
+  page_number: 2,
+  start_offset: 0,
+  end_offset: 40,
+};
+const paragraph = {
+  type: 'paragraph',
+  text: 'The café opens at nine. <a href="https://example.test">Link</a>',
+  citations: [citation, { ...citation, filename: null, page_number: 3 }],
+};
+const answered = { type: 'done', outcome: 'answered' };
+
+function answerStream() {
+  const stream = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = stream.writable.getWriter();
+  const response = new Response(stream.readable, {
+    headers: { 'Content-Type': 'application/x-ndjson' },
+  });
+  return {
+    response,
+    write(value: unknown) {
+      return writer.write(new TextEncoder().encode(`${JSON.stringify(value)}\n`));
+    },
+    writeBytes(value: Uint8Array) {
+      return writer.write(value);
+    },
+    close: () => writer.close(),
+  };
+}
+
+function stubApi(request: (path: string, init: RequestInit) => Response | Promise<Response>) {
+  const fetchDocument = vi.fn(async (path: string, init: RequestInit) => request(path, init));
+  vi.stubGlobal('fetch', fetchDocument);
+  return fetchDocument;
+}
+
+function renderApp(path = '/ask') {
+  window.history.replaceState(null, '', path);
+  return render(() => <App />);
+}
+
+async function ask(view: ReturnType<typeof renderApp>, question: string) {
+  fireEvent.input(await view.findByRole('textbox', { name: 'Question' }), {
+    target: { value: question },
+  });
+  fireEvent.click(view.getByRole('button', { name: 'Ask documents' }));
+}
+
+afterEach(() => {
+  cleanup();
+  window.history.replaceState(null, '', '/');
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+test('renders each complete cited paragraph during streaming and keeps labels inert', async () => {
+  const stream = answerStream();
+  const fetchDocument = stubApi(() => stream.response);
+  const view = renderApp();
+  await view.findByRole('textbox', { name: 'Question' });
+  const { artifact } = await captureArtifact(
+    async () => {
+      await ask(view, '  When does the café open?  ');
+      expect(fetchDocument).toHaveBeenCalledWith('/api/documents/ask', expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ question: 'When does the café open?' }),
+      }));
+
+      const bytes = new TextEncoder().encode(`${JSON.stringify(paragraph)}\n`);
+      const split = bytes.indexOf(0xc3) + 1;
+      await stream.writeBytes(bytes.slice(0, split));
+      expect(view.queryByText(paragraph.text)).toBeNull();
+      await stream.writeBytes(bytes.slice(split));
+
+      expect(await view.findByText(paragraph.text)).toBeInTheDocument();
+      const link = view.getByRole('link', { name: `${citation.filename} · Page 2` });
+      expect(link).toHaveAttribute('href', `/documents/${documentId}/pages/2`);
+      expect(link).toHaveAttribute('target', '_blank');
+      expect(view.getByRole('link', { name: 'Uploaded PDF · Page 3' }))
+        .toHaveAttribute('href', `/documents/${documentId}/pages/3`);
+      expect(view.queryByRole('link', { name: 'Link' })).toBeNull();
+      expect(view.queryByRole('img')).toBeNull();
+      expect(view.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+
+      await stream.write(answered);
+      expect(await view.findByText('Answer complete.')).toBeInTheDocument();
+    },
+    { scenario: 'streamed-document-answer' },
+  );
+  expectNoDiagnostics(artifact);
+});
+
+test('cancels the request, marks the existing answer incomplete, and ignores later events', async () => {
+  const first = answerStream();
+  const second = answerStream();
+  const fetchDocument = stubApi((_path, init) =>
+    init.body === JSON.stringify({ question: 'First question' })
+      ? first.response
+      : second.response,
+  );
+  const view = renderApp();
+  await ask(view, 'First question');
+  await first.write(paragraph);
+  expect(await view.findByText(paragraph.text)).toBeInTheDocument();
+  fireEvent.click(view.getByRole('button', { name: 'Cancel' }));
+
+  expect(fetchDocument.mock.calls[0]?.[1].signal?.aborted).toBe(true);
+  expect(await view.findByRole('alert')).toHaveTextContent('Answer incomplete. Request canceled.');
+  expect(view.getByText(paragraph.text)).toBeInTheDocument();
+
+  await ask(view, 'Second question');
+  await second.write({ ...paragraph, text: 'A fresh answer.' });
+  await first.write({ ...paragraph, text: 'A late paragraph.' });
+  await second.write(answered);
+  await view.findByText('Answer complete.');
+  expect(view.getByText('A fresh answer.')).toBeInTheDocument();
+  expect(view.queryByText(paragraph.text)).toBeNull();
+  expect(view.queryByText('A late paragraph.')).toBeNull();
+  expect(view.queryByRole('alert')).toBeNull();
+});
+
+test('aborts a pending request when leaving the ask route', async () => {
+  vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+  const stream = answerStream();
+  const fetchDocument = stubApi((path) =>
+    path === '/api/documents/ask'
+      ? stream.response
+      : Response.json({ items: [], next_cursor: null }),
+  );
+  const view = renderApp();
+  await ask(view, 'Leave during this request');
+  fireEvent.click(view.getByRole('link', { name: 'Home' }), { button: 0 });
+  expect(await view.findByRole('heading', { name: 'Documents' })).toBeInTheDocument();
+  await waitFor(() => {
+    expect(fetchDocument.mock.calls[0]?.[1].signal?.aborted).toBe(true);
+  });
+  await stream.close();
+});
+
+test('opens the original page route directly on each load and reports an unavailable image', async () => {
+  const path = `/documents/${documentId}/pages/2`;
+  const view = renderApp(path);
+  expect(await view.findByRole('heading', { name: 'Page 2' })).toBeInTheDocument();
+  const image = view.getByRole('img', { name: 'Original PDF page 2' });
+  expect(image).toHaveAttribute('src', `/api/documents/${documentId}/pages/2/preview`);
+  fireEvent.load(image);
+  expect(view.queryByRole('alert')).toBeNull();
+
+  view.unmount();
+  const reloaded = renderApp(path);
+  expect(await reloaded.findByRole('heading', { name: 'Page 2' })).toBeInTheDocument();
+  fireEvent.error(reloaded.getByRole('img', { name: 'Original PDF page 2' }));
+  expect(await reloaded.findByRole('alert')).toHaveTextContent('Page preview unavailable.');
+  expect(reloaded.getByRole('heading', { name: 'Page 2' })).toBeInTheDocument();
+});
+
+test('shows an initial request failure and then a distinct insufficient-evidence result', async () => {
+  const stream = answerStream();
+  stubApi((_path, init) => init.body === JSON.stringify({ question: 'Service unavailable' })
+    ? Response.json({ detail: 'Internal service details' }, { status: 503 })
+    : stream.response);
+  const view = renderApp();
+  await ask(view, 'Service unavailable');
+  expect(await view.findByRole('alert')).toHaveTextContent('Could not start an answer.');
+  expect(view.queryByText('Internal service details')).toBeNull();
+
+  await ask(view, 'Unanswerable question');
+  await stream.write({ type: 'done', outcome: 'insufficient_evidence' });
+  expect(await view.findByText('The indexed documents don’t provide enough evidence to answer.'))
+    .toBeInTheDocument();
+  expect(view.queryByRole('alert')).toBeNull();
+  expect(view.queryByRole('region', { name: 'Answer' })).toBeNull();
+});
+
+test.each([
+  { type: 'error', code: 'generation_failed', message: 'Internal service details' },
+  null,
+])('retains cited paragraphs when a stream is interrupted (%j)', async (terminal) => {
+  const stream = answerStream();
+  stubApi(() => stream.response);
+  const view = renderApp();
+  await ask(view, 'Interrupted question');
+  await stream.write(paragraph);
+  expect(await view.findByText(paragraph.text)).toBeInTheDocument();
+
+  if (terminal === null) await stream.close();
+  else await stream.write(terminal);
+  expect(await view.findByRole('alert')).toHaveTextContent('Answer incomplete.');
+  expect(view.getByText(paragraph.text)).toBeInTheDocument();
+  expect(view.queryByText('Internal service details')).toBeNull();
+});
+
+test.each([
+  { ...citation, document_id: 'https://example.test' },
+  { ...citation, document_id: `${documentId}/../other` },
+  { ...citation, page_number: 0 },
+  { ...citation, page_number: '2/../1' },
+])('rejects a whole paragraph with invalid citation coordinates (%j)', async (forged) => {
+  const stream = answerStream();
+  stubApi(() => stream.response);
+  const view = renderApp();
+  await ask(view, 'Does this cite an original page?');
+  await stream.write({
+    ...paragraph,
+    citations: [citation, { ...forged, href: 'https://example.test' }],
+  });
+
+  expect(await view.findByRole('alert')).toHaveTextContent('Answer incomplete.');
+  expect(view.queryByRole('region', { name: 'Answer' })).toBeNull();
+  expect(view.queryByText(paragraph.text)).toBeNull();
+});
