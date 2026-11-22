@@ -20,7 +20,7 @@ FastAPI returns HTTP 422 for an invalid prompt and HTTP 502 if Ollama fails befo
 
 ## Local embeddings
 
-The embedding client uses `embeddinggemma:300m` on a loopback Ollama server. The Compose service disables Ollama cloud features. For a native Ollama server, set `OLLAMA_NO_CLOUD=1` and restart it before using the embedding client.
+The embedding client uses `embeddinggemma:300m` on a loopback Ollama server. The Compose service disables Ollama cloud features. For a native Ollama server, set `OLLAMA_NO_CLOUD=1` and restart it before using embeddings or cited answers.
 
 For Compose, run `docker compose exec ollama-inference ollama pull embeddinggemma:300m` from the repository root. For a native server, run `ollama pull embeddinggemma:300m`.
 
@@ -104,9 +104,10 @@ The endpoint returns `413` for oversized uploads and `415` for non-PDF content. 
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Base URL for the local Ollama API |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Base URL for the local Ollama API. Cited answers require a loopback origin. |
 | `OLLAMA_MODEL` | `qwen3:4b` | Installed Ollama model to use for chat |
 | `OLLAMA_READ_TIMEOUT` | `120` | Maximum idle read time in seconds, including the wait for the first response |
+| `OLLAMA_GENERATION_TIMEOUT` | `120` | Total time in seconds to open and read the Ollama stream for a cited answer |
 | `OLLAMA_EMBEDDING_BASE_URL` | `http://127.0.0.1:11434` | Loopback origin for the embedding API |
 | `OLLAMA_EMBEDDING_EXPECTED_DIGEST` | Pinned EmbeddingGemma manifest digest | Expected digest reported by `GET /api/tags` |
 | `OLLAMA_EMBEDDING_REQUEST_TIMEOUT` | `60` | Deadline for each Ollama embedding or digest request, in seconds |
