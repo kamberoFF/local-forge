@@ -1,4 +1,4 @@
-const documentsPath = '/api/documents';
+export const documentsPath = '/api/documents';
 const documentIdPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
 export type DocumentSummary = {
@@ -36,8 +36,32 @@ export function isDocumentId(value: string): boolean {
   return documentIdPattern.test(value);
 }
 
+export type DocumentPageReference = {
+  documentId: string;
+  pageNumber: number;
+};
+
+export function parseDocumentPage(
+  documentId: unknown,
+  pageNumber: unknown,
+): DocumentPageReference | undefined {
+  if (
+    typeof documentId === 'string' &&
+    isDocumentId(documentId) &&
+    typeof pageNumber === 'number' &&
+    Number.isSafeInteger(pageNumber) &&
+    pageNumber > 0
+  ) {
+    return { documentId, pageNumber };
+  }
+}
+
 export function getExtractionUrl(id: string): string {
   return `${documentsPath}/${encodeURIComponent(id)}/extraction`;
+}
+
+export function getPagePreviewUrl(page: DocumentPageReference): string {
+  return `${documentsPath}/${encodeURIComponent(page.documentId)}/pages/${page.pageNumber}/preview`;
 }
 
 function parseSummary(value: unknown): DocumentSummary {
