@@ -35,3 +35,22 @@ def test_pinned_embedding_model_accepts_chunk_limits_and_rejects_truncation():
             assert not error.value.retryable
 
     asyncio.run(check_model())
+
+
+@pytest.mark.skipif(
+    os.getenv("OLLAMA_RUN_EMBEDDING_SMOKE") != "1",
+    reason="requires local Ollama with the pinned EmbeddingGemma model",
+)
+def test_pinned_embedding_model_accepts_questions_at_the_byte_limit():
+    normal_question = "Кога започва отчетният период?"
+    limit_question = "文" * 255 + "？"
+    assert len(limit_question.encode("utf-8")) == 768
+
+    async def check_model():
+        async with OllamaEmbeddings() as client:
+            normal_vector = await client.embed_question(normal_question)
+            limit_vector = await client.embed_question(limit_question)
+        assert len(normal_vector) == len(limit_vector) == 768
+        assert normal_vector != limit_vector
+
+    asyncio.run(check_model())
