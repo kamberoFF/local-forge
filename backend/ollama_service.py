@@ -186,15 +186,20 @@ async def open_cited_reply(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
-        payload: dict[str, object] = {
-            "messages": messages,
-            "options": {"num_ctx": 8192, "num_predict": 768, "temperature": 0},
+        options: dict[str, object] = {
+            "num_ctx": 8192,
+            "num_predict": 768,
+            "temperature": 0,
         }
+        payload: dict[str, object] = {"messages": messages, "options": options}
         prefix = ""
         if settings.model == _DEFAULT_CHAT_MODEL:
             prefix = _QWEN3_JSON_PREFIX
             messages.append({"role": "assistant", "content": prefix})
             payload["think"] = False
+            # Qwen3 can start reasoning after a complete JSON record. Keep the model's
+            # usual chat delimiters because the request overrides its stop list.
+            options["stop"] = ["<|im_start|>", "<|im_end|>", "\n<think>"]
 
         async with asyncio.timeout_at(deadline):
             client = await resources.enter_async_context(
