@@ -1,0 +1,151 @@
+# Verify retrieval and cited answers
+
+Use an isolated stack for this workload. The fixture uploads synthetic PDFs and waits for both workers to publish 10,000 chunks. The measurement unloads both Ollama models three times.
+
+## Start the isolated stack
+
+From the repository root, copy `.env.example` to `retrieval.env` and set independent passwords. Use unused loopback ports. The recorded run used these settings.
+
+```dotenv
+POSTGRES_PORT=15443
+MINIO_PORT=19403
+RABBITMQ_PORT=15683
+RABBITMQ_MANAGEMENT_PORT=16683
+RABBITMQ_VHOST=retrieval-verify
+OLLAMA_BASE_URL=http://127.0.0.1:11445
+OLLAMA_EMBEDDING_BASE_URL=http://127.0.0.1:11445
+```
+
+```powershell
+$retrievalCompose = @('-p', 'local-forge-retrieval-verify', '--env-file', 'retrieval.env', '-f', 'compose.yaml', '-f', 'compose.ingestion.yaml')
+docker compose @retrievalCompose up -d --wait postgres-pgvector minio rabbitmq
+docker compose @retrievalCompose exec -T rabbitmq sh -c 'rabbitmqctl add_vhost retrieval-verify && rabbitmqctl set_permissions -p retrieval-verify "$RABBITMQ_DEFAULT_USER" ".*" ".*" ".*"'
+```
+
+Start a dedicated native Ollama server in another terminal. Use Vulkan to reproduce the recorded GPU placement on this host.
+
+```powershell
+$env:OLLAMA_HOST = '127.0.0.1:11445'
+$env:OLLAMA_NO_CLOUD = '1'
+$env:OLLAMA_VULKAN = '1'
+ollama serve
+```
+
+Point the Ollama CLI at the dedicated server and pull the pinned model names. Compare the digests with the environment record in [samples.jsonl](retrieval-baseline/samples.jsonl).
+
+```powershell
+$env:OLLAMA_HOST = '127.0.0.1:11445'
+ollama pull embeddinggemma:300m
+ollama pull qwen3:4b
+```
+
+From `backend/`, apply the migration. Run the API and each worker in its own terminal from that directory.
+
+```powershell
+uv run --locked --env-file ../retrieval.env alembic upgrade head
+uv run --locked --env-file ../retrieval.env uvicorn main:app --host 127.0.0.1 --port 18084 --no-access-log
+uv run --locked --env-file ../retrieval.env python -m document_worker
+uv run --locked --env-file ../retrieval.env python -m document_index_worker
+```
+
+## Upload and measure the fixture
+
+From `backend/`, choose an empty output directory and run the fixture generator. It saves the SHA-256, API-assigned document ID, and expected chunk count for each upload in the manifest. It verifies that all 52 indexing jobs succeed on their first attempt and runs `ANALYZE` before counting the published chunks. Keep the manifest with the stack that produced it.
+
+```powershell
+$retrievalOutput = Join-Path $env:TEMP 'retrieval-run'
+uv run --locked --env-file ../retrieval.env python -m verification.retrieval_fixture "$retrievalOutput/manifest.json" --benchmark
+```
+
+When the generator prints `10000/10000 chunks published`, stop both workers and keep the API, Ollama, and Compose services running. Run the measurements before the browser check so its model requests stay outside the timed workload.
+
+```powershell
+uv run --locked --env-file ../retrieval.env python -m verification.measure_retrieval "$retrievalOutput/manifest.json" "$retrievalOutput/samples.jsonl"
+uv run --locked python -m verification.summarize_retrieval "$retrievalOutput/samples.jsonl"
+```
+
+The fixture pairs four nonblank source pages with 9,996 distractor pages. The generator rotates through 21 subjects and 12 actions in 50 numbered field journals. The archive handbook has a blank page between the identifier and Bulgarian passage. The Terrapin guide has the hatchling passage and an instruction-like passage that names an external URL. [Fixture generator and question strings](../backend/verification/retrieval_fixture.py)
+
+## Check the browser workflow
+
+From `frontend/`, install the locked dependencies and start Vite with the dedicated API as its proxy target.
+
+```powershell
+bun install --frozen-lockfile
+$env:VITE_API_PROXY_TARGET = 'http://127.0.0.1:18084'
+bun run dev --host 127.0.0.1 --port 15184
+```
+
+With Chrome installed, run the browser check from `backend/`. Set `$retrievalOutput` to the same directory that contains the generated manifest.
+
+```powershell
+uv run --locked --with playwright==1.65.2 python -m verification.check_retrieval_browser "$retrievalOutput/manifest.json"
+```
+
+The check submits the exact identifier and opens its citation in a new tab. It compares the response pixels to the original PDF page and repeats the comparison after reload. It verifies that the completed answer stays open, that a missing preview shows an accessible error, and that the instruction-like passage produces only links to valid pages on the app's origin.
+
+When you finish, stop Vite, the API, the dedicated Ollama server, and the Compose services. Run `docker compose @retrievalCompose stop` from the repository root to keep the fixture volumes.
+
+## Recorded source checks
+
+The five functional prompts passed on 2026-11-22 at `dad579c`. Each cited chunk ID resolved to a stored row with matching coordinates. The expected sources' Unicode code-point offsets decoded to the stored chunk text in the persisted extraction. The four cited nonblank previews and the blank page matched the original pixels. Chrome `157.0.8103.80` passed the live browser check. [Recorded fixture IDs and hashes](retrieval-baseline/manifest.json)
+
+| Question | Expected source | Expected answer |
+| --- | --- | --- |
+| What is the RZK-907 inspection interval? | Archive handbook.pdf, page 1 | Every 73 days |
+| What bedding prevents newborn turtles from cooling down in their enclosure? | Terrapin field guide.pdf, page 1 | A fleece blanket |
+| Колко отделения има архивният шкаф? | Archive handbook.pdf, page 3 | Four compartments |
+| What material is the base of the winged anchor display? | Terrapin field guide.pdf, page 2 | Brass |
+| Which spacecraft landed on Neptune in 1979? | None | Insufficient evidence |
+
+The exploratory question "How should staff keep newborn turtles warm right after they arrive?" missed the expected chunk in the top five. Exact cosine ranked it first. HNSW missed it with the production index and with a rebuilt shadow index, and the lexical candidate limit cut off its only shared term. The measured paraphrase shared "enclosure" and returned the expected chunk at rank two. The PostgreSQL integration test covers a vector-only match with controlled vectors.
+
+An earlier run reported `generation_failed` after the valid paraphrase paragraph in 10 warm trials and one cold trial. Qwen3 started another reasoning block after the paragraph. The default Qwen3 configuration now stops at that block marker. All 15 focused live retries and the complete recorded run passed. [Answer stream tests](../backend/tests/test_document_answers.py)
+
+## Recorded latency
+
+The Windows 11 Pro N `26300` host had a Ryzen 7 7735HS, 16 logical CPUs, 16 GB RAM, and an RTX 4050 Laptop GPU with 6,141 MiB VRAM and driver `616.92`. Three preflight CPU samples were 5%, 21%, and 17%. GPU utilization was 0% before the run.
+
+Docker Desktop `4.99.0` and Engine `29.9.3` ran a Linux VM with 16 logical CPUs and 7.36 GiB memory. The stack used PostgreSQL `17.12`, pgvector `0.8.7`, RabbitMQ `4.2.9`, and MinIO `RELEASE.2025-10-15T17-29-55Z`. The host used Python `3.14.6`, FastAPI `0.165.0`, Uvicorn `0.54.0`, PyMuPDF `2.1`, and Bun `1.3.14`.
+
+Native Ollama `0.40.16` ran with cloud features disabled, debug logging enabled, one parallel request, and a five-minute default keep-alive. The runner logged all 25 EmbeddingGemma layers and all 37 Qwen3 layers on the RTX 4050 via Vulkan. Polling `/api/ps` at about 100 ms intervals recorded each trial's residency. Reported VRAM matched model size while loaded. [Per-trial samples and model digests](retrieval-baseline/samples.jsonl)
+
+| Model | Manifest digest | Loaded VRAM (bytes) | Context |
+| --- | --- | ---: | ---: |
+| `embeddinggemma:300m` | `85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1` | 676,205,690 | 2,048 |
+| `qwen3:4b` | `359d7dd4bcdab3d86b87d73ac27966f4dbb9f5efdfcc75d34a8764a09474fae7` | 3,788,421,201 | 8,192 |
+
+The warm workload was one serial run of 30 requests, rotating the identifier, paraphrase, and Bulgarian questions ten times each. Both models stayed resident. The timer started before the HTTP request and stopped at the first server-validated paragraph and again at stream completion. Preview timing used a separate request and ended when the client had read the PNG. The script then compared its pixels with the expected raster. The p95 uses the nearest-rank method.
+
+The separate phase replay issued 30 warm embeddings and 30 searches with the same rotation. Embedding includes the pinned-model check and the HTTP request. Database retrieval includes the contract check, both candidate queries, fusion, and loading the top five chunks. It starts with the question vector ready. These phase times come from separate calls. They cannot be subtracted from an individual answer request.
+
+| Warm measurement | Samples | Median (ms) | p95 (ms) | Range (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Question embedding | 30 | 89.264 | 119.101 | 78.603–124.353 |
+| Database retrieval | 30 | 29.718 | 113.650 | 10.848–124.329 |
+| First validated paragraph | 30 | 838.806 | 968.162 | 688.641–1,064.688 |
+| Full answer | 30 | 840.437 | 970.424 | 689.896–1,065.846 |
+| Cited page preview | 30 | 515.548 | 763.104 | 457.816–765.477 |
+
+Each cold trial started with an empty `/api/ps` response. Docker services, filesystem caches, and GPU caches stayed warm. EmbeddingGemma loaded first and Qwen3 loaded during generation. The residency samples showed both models present by 9.62–10.67 s and no evictions during generation. Each cold trial preceded a block of ten warm trials.
+
+| Cold question | First paragraph (ms) | Full answer (ms) | Preview (ms) |
+| --- | ---: | ---: | ---: |
+| Exact identifier | 10,955.428 | 10,957.496 | 906.972 |
+| Paraphrase | 11,387.945 | 11,390.204 | 554.908 |
+| Bulgarian passage | 10,335.923 | 10,337.380 | 554.167 |
+| Median | 10,955.428 | 10,957.496 | 554.908 |
+
+All five functional, 30 warm, three cold, and 30 phase replay samples passed. The unknown question returned only `done: insufficient_evidence`. Warm generation accounts for most of the answer time. In a separate browser check, the native runner logged 410–599 ms of GPU token evaluation for several 25–37 token generations. Cold answer time mostly came from model loading. This baseline covers one host, a synthetic corpus, and sequential requests.
+
+## Recorded PostgreSQL plans
+
+`EXPLAIN (ANALYZE, BUFFERS)` used the production SQL and planner settings. All five vector plans used the cosine HNSW index with an inner 20-row limit. All five lexical plans used the full-text GIN index, then ranked the bitmap matches before the 20-row limit. The lexical work varied with overlap. The exact-identifier query matched 8,340 rows because the query also includes common terms. [All ten plans with the vector constants elided](retrieval-baseline/plans.txt)
+
+| Question | Vector execution (ms) | Lexical matches | Lexical execution (ms) |
+| --- | ---: | ---: | ---: |
+| Exact identifier | 4.740 | 8,340 | 84.339 |
+| Paraphrase | 2.243 | 1,681 | 16.182 |
+| Bulgarian passage | 1.094 | 1 | 0.121 |
+| Instruction-like passage | 2.968 | 7,499 | 78.333 |
+| Unknown | 5.687 | 2,520 | 25.165 |

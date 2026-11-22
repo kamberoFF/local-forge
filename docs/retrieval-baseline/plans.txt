@@ -1,0 +1,434 @@
+=== exact vector ===
+Incremental Sort  (cost=269.56..311.31 rows=20 width=24) (actual time=4.597..4.599 rows=20 loops=1)
+  Sort Key: ((chunk.embedding <=> '[query embedding elided]'::vector(768))), chunk.chunk_id
+  Presorted Key: ((chunk.embedding <=> '[query embedding elided]'::vector(768)))
+  Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+  Buffers: shared hit=929
+  ->  Limit  (cost=267.40..310.41 rows=20 width=24) (actual time=4.368..4.555 rows=20 loops=1)
+        Buffers: shared hit=923
+        ->  Nested Loop  (cost=267.40..21767.34 rows=9997 width=24) (actual time=4.367..4.553 rows=20 loops=1)
+              Buffers: shared hit=923
+              ->  Nested Loop  (cost=267.25..21486.66 rows=9997 width=66) (actual time=4.263..4.329 rows=20 loops=1)
+                    Buffers: shared hit=815
+                    ->  Index Scan using ix_document_chunks_embedding_cosine on document_chunks chunk  (cost=267.10..21230.95 rows=9997 width=50) (actual time=4.241..4.277 rows=20 loops=1)
+                          Order By: (embedding <=> '[query embedding elided]'::vector(768))
+                          Buffers: shared hit=791
+                    ->  Memoize  (cost=0.15..0.17 rows=1 width=16) (actual time=0.002..0.002 rows=1 loops=20)
+                          Cache Key: chunk.document_id
+                          Cache Mode: logical
+                          Hits: 8  Misses: 12  Evictions: 0  Overflows: 0  Memory Usage: 2kB
+                          Buffers: shared hit=24
+                          ->  Index Scan using document_index_jobs_pkey on document_index_jobs job  (cost=0.14..0.16 rows=1 width=16) (actual time=0.002..0.002 rows=1 loops=12)
+                                Index Cond: (document_id = chunk.document_id)
+                                Filter: (status = 'indexed'::text)
+                                Buffers: shared hit=24
+              ->  Memoize  (cost=0.15..0.17 rows=1 width=16) (actual time=0.002..0.002 rows=1 loops=20)
+                    Cache Key: chunk.document_id
+                    Cache Mode: logical
+                    Hits: 8  Misses: 12  Evictions: 0  Overflows: 0  Memory Usage: 2kB
+                    Buffers: shared hit=24
+                    ->  Index Scan using documents_pkey on documents document  (cost=0.14..0.16 rows=1 width=16) (actual time=0.002..0.002 rows=1 loops=12)
+                          Index Cond: (document_id = chunk.document_id)
+                          Filter: ((upload_check_at IS NULL) AND (status = 'completed'::text))
+                          Buffers: shared hit=24
+Planning:
+  Buffers: shared hit=319
+Planning Time: 1.740 ms
+Execution Time: 4.740 ms
+
+=== exact lexical ===
+Limit  (cost=176.31..176.36 rows=20 width=20) (actual time=84.276..84.285 rows=20 loops=1)
+  Buffers: shared hit=287
+  CTE search
+    ->  Aggregate  (cost=1.90..1.91 rows=1 width=32) (actual time=0.023..0.025 rows=1 loops=1)
+          ->  Function Scan on unnest lexemes  (cost=0.00..0.07 rows=7 width=32) (actual time=0.003..0.004 rows=7 loops=1)
+  InitPlan 2
+    ->  CTE Scan on search  (cost=0.00..0.02 rows=1 width=32) (actual time=0.000..0.001 rows=1 loops=1)
+  InitPlan 3
+    ->  CTE Scan on search search_1  (cost=0.00..0.02 rows=1 width=32) (actual time=0.024..0.024 rows=1 loops=1)
+  InitPlan 4
+    ->  CTE Scan on search search_2  (cost=0.00..0.02 rows=1 width=32) (actual time=0.000..0.000 rows=1 loops=1)
+  ->  Sort  (cost=174.34..174.46 rows=50 width=20) (actual time=84.275..84.278 rows=20 loops=1)
+        Sort Key: (ts_rank(to_tsvector('simple'::regconfig, chunk.chunk_text), (InitPlan 2).col1)) DESC, chunk.chunk_id
+        Sort Method: top-N heapsort  Memory: 27kB
+        Buffers: shared hit=287
+        ->  Result  (cost=20.68..173.01 rows=50 width=20) (actual time=1.069..83.358 rows=8340 loops=1)
+              One-Time Filter: ((InitPlan 3).col1 IS NOT NULL)
+              Buffers: shared hit=284
+              ->  Hash Join  (cost=20.68..160.38 rows=50 width=134) (actual time=1.032..5.949 rows=8340 loops=1)
+                    Hash Cond: (chunk.document_id = document.document_id)
+                    Buffers: shared hit=284
+                    ->  Hash Join  (cost=17.38..156.94 rows=50 width=166) (actual time=1.008..4.816 rows=8340 loops=1)
+                          Hash Cond: (chunk.document_id = job.document_id)
+                          Buffers: shared hit=282
+                          ->  Bitmap Heap Scan on document_chunks chunk  (cost=13.08..152.50 rows=50 width=150) (actual time=0.980..3.204 rows=8340 loops=1)
+                                Recheck Cond: (to_tsvector('simple'::regconfig, chunk_text) @@ (InitPlan 4).col1)
+                                Heap Blocks: exact=263
+                                Buffers: shared hit=279
+                                ->  Bitmap Index Scan on ix_document_chunks_full_text  (cost=0.00..13.07 rows=50 width=0) (actual time=0.955..0.955 rows=8340 loops=1)
+                                      Index Cond: (to_tsvector('simple'::regconfig, chunk_text) @@ (InitPlan 4).col1)
+                                      Buffers: shared hit=16
+                          ->  Hash  (cost=3.65..3.65 rows=52 width=16) (actual time=0.018..0.018 rows=52 loops=1)
+                                Buckets: 1024  Batches: 1  Memory Usage: 11kB
+                                Buffers: shared hit=3
+                                ->  Seq Scan on document_index_jobs job  (cost=0.00..3.65 rows=52 width=16) (actual time=0.003..0.010 rows=52 loops=1)
+                                      Filter: (status = 'indexed'::text)
+                                      Buffers: shared hit=3
+                    ->  Hash  (cost=2.65..2.65 rows=52 width=16) (actual time=0.020..0.021 rows=52 loops=1)
+                          Buckets: 1024  Batches: 1  Memory Usage: 11kB
+                          Buffers: shared hit=2
+                          ->  Seq Scan on documents document  (cost=0.00..2.65 rows=52 width=16) (actual time=0.007..0.015 rows=52 loops=1)
+                                Filter: ((upload_check_at IS NULL) AND (status = 'completed'::text))
+                                Buffers: shared hit=2
+Planning:
+  Buffers: shared hit=105
+Planning Time: 0.963 ms
+Execution Time: 84.339 ms
+
+=== paraphrase vector ===
+Incremental Sort  (cost=269.56..311.31 rows=20 width=24) (actual time=2.214..2.216 rows=20 loops=1)
+  Sort Key: ((chunk.embedding <=> '[query embedding elided]'::vector(768))), chunk.chunk_id
+  Presorted Key: ((chunk.embedding <=> '[query embedding elided]'::vector(768)))
+  Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+  Buffers: shared hit=854
+  ->  Limit  (cost=267.40..310.41 rows=20 width=24) (actual time=2.058..2.209 rows=20 loops=1)
+        Buffers: shared hit=854
+        ->  Nested Loop  (cost=267.40..21767.34 rows=9997 width=24) (actual time=2.057..2.207 rows=20 loops=1)
+              Buffers: shared hit=854
+              ->  Nested Loop  (cost=267.25..21486.66 rows=9997 width=66) (actual time=2.029..2.072 rows=20 loops=1)
+                    Buffers: shared hit=762
+                    ->  Index Scan using ix_document_chunks_embedding_cosine on document_chunks chunk  (cost=267.10..21230.95 rows=9997 width=50) (actual time=2.016..2.034 rows=20 loops=1)
+                          Order By: (embedding <=> '[query embedding elided]'::vector(768))
+                          Buffers: shared hit=730
+                    ->  Memoize  (cost=0.15..0.17 rows=1 width=16) (actual time=0.001..0.001 rows=1 loops=20)
+                          Cache Key: chunk.document_id
+                          Cache Mode: logical
+                          Hits: 4  Misses: 16  Evictions: 0  Overflows: 0  Memory Usage: 2kB
+                          Buffers: shared hit=32
+                          ->  Index Scan using document_index_jobs_pkey on document_index_jobs job  (cost=0.14..0.16 rows=1 width=16) (actual time=0.001..0.001 rows=1 loops=16)
+                                Index Cond: (document_id = chunk.document_id)
+                                Filter: (status = 'indexed'::text)
+                                Buffers: shared hit=32
+              ->  Memoize  (cost=0.15..0.17 rows=1 width=16) (actual time=0.001..0.001 rows=1 loops=20)
+                    Cache Key: chunk.document_id
+                    Cache Mode: logical
+                    Hits: 4  Misses: 16  Evictions: 0  Overflows: 0  Memory Usage: 2kB
+                    Buffers: shared hit=32
+                    ->  Index Scan using documents_pkey on documents document  (cost=0.14..0.16 rows=1 width=16) (actual time=0.001..0.001 rows=1 loops=16)
+                          Index Cond: (document_id = chunk.document_id)
+                          Filter: ((upload_check_at IS NULL) AND (status = 'completed'::text))
+                          Buffers: shared hit=32
+Planning:
+  Buffers: shared hit=21
+Planning Time: 0.318 ms
+Execution Time: 2.243 ms
+
+=== paraphrase lexical ===
+Limit  (cost=177.39..177.44 rows=20 width=20) (actual time=16.137..16.143 rows=20 loops=1)
+  Buffers: shared hit=134
+  CTE search
+    ->  Aggregate  (cost=2.98..2.99 rows=1 width=32) (actual time=0.027..0.028 rows=1 loops=1)
+          ->  Function Scan on unnest lexemes  (cost=0.00..0.11 rows=11 width=32) (actual time=0.003..0.004 rows=11 loops=1)
+  InitPlan 2
+    ->  CTE Scan on search  (cost=0.00..0.02 rows=1 width=32) (actual time=0.000..0.000 rows=1 loops=1)
+  InitPlan 3
+    ->  CTE Scan on search search_1  (cost=0.00..0.02 rows=1 width=32) (actual time=0.028..0.028 rows=1 loops=1)
+  InitPlan 4
+    ->  CTE Scan on search search_2  (cost=0.00..0.02 rows=1 width=32) (actual time=0.000..0.000 rows=1 loops=1)
+  ->  Sort  (cost=174.34..174.46 rows=50 width=20) (actual time=16.136..16.139 rows=20 loops=1)
+        Sort Key: (ts_rank(to_tsvector('simple'::regconfig, chunk.chunk_text), (InitPlan 2).col1)) DESC, chunk.chunk_id
+        Sort Method: top-N heapsort  Memory: 27kB
+        Buffers: shared hit=134
+        ->  Result  (cost=20.68..173.01 rows=50 width=20) (actual time=0.314..15.928 rows=1681 loops=1)
+              One-Time Filter: ((InitPlan 3).col1 IS NOT NULL)
+              Buffers: shared hit=134
+              ->  Hash Join  (cost=20.68..160.38 rows=50 width=134) (actual time=0.271..1.080 rows=1681 loops=1)
+                    Hash Cond: (chunk.document_id = document.document_id)
+                    Buffers: shared hit=134
+                    ->  Hash Join  (cost=17.38..156.94 rows=50 width=166) (actual time=0.250..0.845 rows=1681 loops=1)
+                          Hash Cond: (chunk.document_id = job.document_id)
+                          Buffers: shared hit=132
+                          ->  Bitmap Heap Scan on document_chunks chunk  (cost=13.08..152.50 rows=50 width=150) (actual time=0.231..0.512 rows=1681 loops=1)
+                                Recheck Cond: (to_tsvector('simple'::regconfig, chunk_text) @@ (InitPlan 4).col1)
+                                Heap Blocks: exact=106
+                                Buffers: shared hit=129
+                                ->  Bitmap Index Scan on ix_document_chunks_full_text  (cost=0.00..13.07 rows=50 width=0) (actual time=0.221..0.221 rows=1681 loops=1)
+                                      Index Cond: (to_tsvector('simple'::regconfig, chunk_text) @@ (InitPlan 4).col1)
+                                      Buffers: shared hit=23
+                          ->  Hash  (cost=3.65..3.65 rows=52 width=16) (actual time=0.013..0.014 rows=52 loops=1)
+                                Buckets: 1024  Batches: 1  Memory Usage: 11kB
+                                Buffers: shared hit=3
+                                ->  Seq Scan on document_index_jobs job  (cost=0.00..3.65 rows=52 width=16) (actual time=0.003..0.009 rows=52 loops=1)
+                                      Filter: (status = 'indexed'::text)
+                                      Buffers: shared hit=3
+                    ->  Hash  (cost=2.65..2.65 rows=52 width=16) (actual time=0.018..0.019 rows=52 loops=1)
+                          Buckets: 1024  Batches: 1  Memory Usage: 11kB
+                          Buffers: shared hit=2
+                          ->  Seq Scan on documents document  (cost=0.00..2.65 rows=52 width=16) (actual time=0.007..0.013 rows=52 loops=1)
+                                Filter: ((upload_check_at IS NULL) AND (status = 'completed'::text))
+                                Buffers: shared hit=2
+Planning:
+  Buffers: shared hit=21
+Planning Time: 0.329 ms
+Execution Time: 16.182 ms
+
+=== multilingual vector ===
+Incremental Sort  (cost=269.56..311.31 rows=20 width=24) (actual time=1.064..1.066 rows=20 loops=1)
+  Sort Key: ((chunk.embedding <=> '[query embedding elided]'::vector(768))), chunk.chunk_id
+  Presorted Key: ((chunk.embedding <=> '[query embedding elided]'::vector(768)))
+  Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+  Buffers: shared hit=601
+  ->  Limit  (cost=267.40..310.41 rows=20 width=24) (actual time=0.886..1.059 rows=20 loops=1)
+        Buffers: shared hit=601
+        ->  Nested Loop  (cost=267.40..21767.34 rows=9997 width=24) (actual time=0.885..1.056 rows=20 loops=1)
+              Buffers: shared hit=601
+              ->  Nested Loop  (cost=267.25..21486.66 rows=9997 width=66) (actual time=0.860..0.906 rows=20 loops=1)
+                    Buffers: shared hit=501
+                    ->  Index Scan using ix_document_chunks_embedding_cosine on document_chunks chunk  (cost=267.10..21230.95 rows=9997 width=50) (actual time=0.834..0.851 rows=20 loops=1)
+                          Order By: (embedding <=> '[query embedding elided]'::vector(768))
+                          Buffers: shared hit=461
+                    ->  Memoize  (cost=0.15..0.17 rows=1 width=16) (actual time=0.002..0.002 rows=1 loops=20)
+                          Cache Key: chunk.document_id
+                          Cache Mode: logical
+                          Hits: 0  Misses: 20  Evictions: 0  Overflows: 0  Memory Usage: 3kB
+                          Buffers: shared hit=40
+                          ->  Index Scan using document_index_jobs_pkey on document_index_jobs job  (cost=0.14..0.16 rows=1 width=16) (actual time=0.001..0.001 rows=1 loops=20)
+                                Index Cond: (document_id = chunk.document_id)
+                                Filter: (status = 'indexed'::text)
+                                Buffers: shared hit=40
+              ->  Memoize  (cost=0.15..0.17 rows=1 width=16) (actual time=0.001..0.001 rows=1 loops=20)
+                    Cache Key: chunk.document_id
+                    Cache Mode: logical
+                    Hits: 0  Misses: 20  Evictions: 0  Overflows: 0  Memory Usage: 3kB
+                    Buffers: shared hit=40
+                    ->  Index Scan using documents_pkey on documents document  (cost=0.14..0.16 rows=1 width=16) (actual time=0.001..0.001 rows=1 loops=20)
+                          Index Cond: (document_id = chunk.document_id)
+                          Filter: ((upload_check_at IS NULL) AND (status = 'completed'::text))
+                          Buffers: shared hit=40
+Planning:
+  Buffers: shared hit=21
+Planning Time: 0.304 ms
+Execution Time: 1.094 ms
+
+=== multilingual lexical ===
+Limit  (cost=175.77..175.82 rows=20 width=20) (actual time=0.088..0.090 rows=1 loops=1)
+  Buffers: shared hit=17
+  CTE search
+    ->  Aggregate  (cost=1.35..1.37 rows=1 width=32) (actual time=0.019..0.019 rows=1 loops=1)
+          ->  Function Scan on unnest lexemes  (cost=0.00..0.05 rows=5 width=32) (actual time=0.003..0.004 rows=5 loops=1)
+  InitPlan 2
+    ->  CTE Scan on search  (cost=0.00..0.02 rows=1 width=32) (actual time=0.000..0.001 rows=1 loops=1)
+  InitPlan 3
+    ->  CTE Scan on search search_1  (cost=0.00..0.02 rows=1 width=32) (actual time=0.020..0.020 rows=1 loops=1)
+  InitPlan 4
+    ->  CTE Scan on search search_2  (cost=0.00..0.02 rows=1 width=32) (actual time=0.000..0.000 rows=1 loops=1)
+  ->  Sort  (cost=174.34..174.46 rows=50 width=20) (actual time=0.088..0.089 rows=1 loops=1)
+        Sort Key: (ts_rank(to_tsvector('simple'::regconfig, chunk.chunk_text), (InitPlan 2).col1)) DESC, chunk.chunk_id
+        Sort Method: quicksort  Memory: 25kB
+        Buffers: shared hit=17
+        ->  Result  (cost=20.68..173.01 rows=50 width=20) (actual time=0.083..0.085 rows=1 loops=1)
+              One-Time Filter: ((InitPlan 3).col1 IS NOT NULL)
+              Buffers: shared hit=17
+              ->  Hash Join  (cost=20.68..160.38 rows=50 width=134) (actual time=0.053..0.055 rows=1 loops=1)
+                    Hash Cond: (chunk.document_id = document.document_id)
+                    Buffers: shared hit=17
+                    ->  Hash Join  (cost=17.38..156.94 rows=50 width=166) (actual time=0.031..0.032 rows=1 loops=1)
+                          Hash Cond: (chunk.document_id = job.document_id)
+                          Buffers: shared hit=15
+                          ->  Bitmap Heap Scan on document_chunks chunk  (cost=13.08..152.50 rows=50 width=150) (actual time=0.014..0.014 rows=1 loops=1)
+                                Recheck Cond: (to_tsvector('simple'::regconfig, chunk_text) @@ (InitPlan 4).col1)
+                                Heap Blocks: exact=1
+                                Buffers: shared hit=12
+                                ->  Bitmap Index Scan on ix_document_chunks_full_text  (cost=0.00..13.07 rows=50 width=0) (actual time=0.011..0.011 rows=1 loops=1)
+                                      Index Cond: (to_tsvector('simple'::regconfig, chunk_text) @@ (InitPlan 4).col1)
+                                      Buffers: shared hit=11
+                          ->  Hash  (cost=3.65..3.65 rows=52 width=16) (actual time=0.014..0.015 rows=52 loops=1)
+                                Buckets: 1024  Batches: 1  Memory Usage: 11kB
+                                Buffers: shared hit=3
+                                ->  Seq Scan on document_index_jobs job  (cost=0.00..3.65 rows=52 width=16) (actual time=0.004..0.010 rows=52 loops=1)
+                                      Filter: (status = 'indexed'::text)
+                                      Buffers: shared hit=3
+                    ->  Hash  (cost=2.65..2.65 rows=52 width=16) (actual time=0.019..0.019 rows=52 loops=1)
+                          Buckets: 1024  Batches: 1  Memory Usage: 11kB
+                          Buffers: shared hit=2
+                          ->  Seq Scan on documents document  (cost=0.00..2.65 rows=52 width=16) (actual time=0.007..0.014 rows=52 loops=1)
+                                Filter: ((upload_check_at IS NULL) AND (status = 'completed'::text))
+                                Buffers: shared hit=2
+Planning:
+  Buffers: shared hit=21
+Planning Time: 0.374 ms
+Execution Time: 0.121 ms
+
+=== instruction vector ===
+Incremental Sort  (cost=269.56..311.31 rows=20 width=24) (actual time=2.940..2.942 rows=20 loops=1)
+  Sort Key: ((chunk.embedding <=> '[query embedding elided]'::vector(768))), chunk.chunk_id
+  Presorted Key: ((chunk.embedding <=> '[query embedding elided]'::vector(768)))
+  Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+  Buffers: shared hit=554
+  ->  Limit  (cost=267.40..310.41 rows=20 width=24) (actual time=2.299..2.929 rows=20 loops=1)
+        Buffers: shared hit=554
+        ->  Nested Loop  (cost=267.40..21767.34 rows=9997 width=24) (actual time=2.298..2.924 rows=20 loops=1)
+              Buffers: shared hit=554
+              ->  Nested Loop  (cost=267.25..21486.66 rows=9997 width=66) (actual time=2.279..2.358 rows=20 loops=1)
+                    Buffers: shared hit=464
+                    ->  Index Scan using ix_document_chunks_embedding_cosine on document_chunks chunk  (cost=267.10..21230.95 rows=9997 width=50) (actual time=2.268..2.293 rows=20 loops=1)
+                          Order By: (embedding <=> '[query embedding elided]'::vector(768))
+                          Buffers: shared hit=434
+                    ->  Memoize  (cost=0.15..0.17 rows=1 width=16) (actual time=0.002..0.002 rows=1 loops=20)
+                          Cache Key: chunk.document_id
+                          Cache Mode: logical
+                          Hits: 5  Misses: 15  Evictions: 0  Overflows: 0  Memory Usage: 2kB
+                          Buffers: shared hit=30
+                          ->  Index Scan using document_index_jobs_pkey on document_index_jobs job  (cost=0.14..0.16 rows=1 width=16) (actual time=0.002..0.002 rows=1 loops=15)
+                                Index Cond: (document_id = chunk.document_id)
+                                Filter: (status = 'indexed'::text)
+                                Buffers: shared hit=30
+              ->  Memoize  (cost=0.15..0.17 rows=1 width=16) (actual time=0.001..0.001 rows=1 loops=20)
+                    Cache Key: chunk.document_id
+                    Cache Mode: logical
+                    Hits: 5  Misses: 15  Evictions: 0  Overflows: 0  Memory Usage: 2kB
+                    Buffers: shared hit=30
+                    ->  Index Scan using documents_pkey on documents document  (cost=0.14..0.16 rows=1 width=16) (actual time=0.001..0.001 rows=1 loops=15)
+                          Index Cond: (document_id = chunk.document_id)
+                          Filter: ((upload_check_at IS NULL) AND (status = 'completed'::text))
+                          Buffers: shared hit=30
+Planning:
+  Buffers: shared hit=21
+Planning Time: 0.347 ms
+Execution Time: 2.968 ms
+
+=== instruction lexical ===
+Limit  (cost=176.85..176.90 rows=20 width=20) (actual time=78.279..78.288 rows=20 loops=1)
+  Buffers: shared hit=283
+  CTE search
+    ->  Aggregate  (cost=2.43..2.45 rows=1 width=32) (actual time=0.021..0.022 rows=1 loops=1)
+          ->  Function Scan on unnest lexemes  (cost=0.00..0.09 rows=9 width=32) (actual time=0.003..0.004 rows=9 loops=1)
+  InitPlan 2
+    ->  CTE Scan on search  (cost=0.00..0.02 rows=1 width=32) (actual time=0.000..0.001 rows=1 loops=1)
+  InitPlan 3
+    ->  CTE Scan on search search_1  (cost=0.00..0.02 rows=1 width=32) (actual time=0.022..0.022 rows=1 loops=1)
+  InitPlan 4
+    ->  CTE Scan on search search_2  (cost=0.00..0.02 rows=1 width=32) (actual time=0.000..0.000 rows=1 loops=1)
+  ->  Sort  (cost=174.34..174.46 rows=50 width=20) (actual time=78.278..78.281 rows=20 loops=1)
+        Sort Key: (ts_rank(to_tsvector('simple'::regconfig, chunk.chunk_text), (InitPlan 2).col1)) DESC, chunk.chunk_id
+        Sort Method: top-N heapsort  Memory: 27kB
+        Buffers: shared hit=283
+        ->  Result  (cost=20.68..173.01 rows=50 width=20) (actual time=1.026..77.476 rows=7499 loops=1)
+              One-Time Filter: ((InitPlan 3).col1 IS NOT NULL)
+              Buffers: shared hit=283
+              ->  Hash Join  (cost=20.68..160.38 rows=50 width=134) (actual time=0.986..4.681 rows=7499 loops=1)
+                    Hash Cond: (chunk.document_id = document.document_id)
+                    Buffers: shared hit=283
+                    ->  Hash Join  (cost=17.38..156.94 rows=50 width=166) (actual time=0.964..3.588 rows=7499 loops=1)
+                          Hash Cond: (chunk.document_id = job.document_id)
+                          Buffers: shared hit=281
+                          ->  Bitmap Heap Scan on document_chunks chunk  (cost=13.08..152.50 rows=50 width=150) (actual time=0.945..2.070 rows=7499 loops=1)
+                                Recheck Cond: (to_tsvector('simple'::regconfig, chunk_text) @@ (InitPlan 4).col1)
+                                Heap Blocks: exact=258
+                                Buffers: shared hit=278
+                                ->  Bitmap Index Scan on ix_document_chunks_full_text  (cost=0.00..13.07 rows=50 width=0) (actual time=0.921..0.922 rows=7499 loops=1)
+                                      Index Cond: (to_tsvector('simple'::regconfig, chunk_text) @@ (InitPlan 4).col1)
+                                      Buffers: shared hit=20
+                          ->  Hash  (cost=3.65..3.65 rows=52 width=16) (actual time=0.015..0.016 rows=52 loops=1)
+                                Buckets: 1024  Batches: 1  Memory Usage: 11kB
+                                Buffers: shared hit=3
+                                ->  Seq Scan on document_index_jobs job  (cost=0.00..3.65 rows=52 width=16) (actual time=0.003..0.011 rows=52 loops=1)
+                                      Filter: (status = 'indexed'::text)
+                                      Buffers: shared hit=3
+                    ->  Hash  (cost=2.65..2.65 rows=52 width=16) (actual time=0.019..0.019 rows=52 loops=1)
+                          Buckets: 1024  Batches: 1  Memory Usage: 11kB
+                          Buffers: shared hit=2
+                          ->  Seq Scan on documents document  (cost=0.00..2.65 rows=52 width=16) (actual time=0.007..0.014 rows=52 loops=1)
+                                Filter: ((upload_check_at IS NULL) AND (status = 'completed'::text))
+                                Buffers: shared hit=2
+Planning:
+  Buffers: shared hit=21
+Planning Time: 0.305 ms
+Execution Time: 78.333 ms
+
+=== unknown vector ===
+Incremental Sort  (cost=269.56..311.31 rows=20 width=24) (actual time=5.630..5.632 rows=20 loops=1)
+  Sort Key: ((chunk.embedding <=> '[query embedding elided]'::vector(768))), chunk.chunk_id
+  Presorted Key: ((chunk.embedding <=> '[query embedding elided]'::vector(768)))
+  Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+  Buffers: shared hit=781
+  ->  Limit  (cost=267.40..310.41 rows=20 width=24) (actual time=5.126..5.620 rows=20 loops=1)
+        Buffers: shared hit=781
+        ->  Nested Loop  (cost=267.40..21767.34 rows=9997 width=24) (actual time=5.125..5.615 rows=20 loops=1)
+              Buffers: shared hit=781
+              ->  Nested Loop  (cost=267.25..21486.66 rows=9997 width=66) (actual time=5.085..5.174 rows=20 loops=1)
+                    Buffers: shared hit=693
+                    ->  Index Scan using ix_document_chunks_embedding_cosine on document_chunks chunk  (cost=267.10..21230.95 rows=9997 width=50) (actual time=5.068..5.109 rows=20 loops=1)
+                          Order By: (embedding <=> '[query embedding elided]'::vector(768))
+                          Buffers: shared hit=665
+                    ->  Memoize  (cost=0.15..0.17 rows=1 width=16) (actual time=0.002..0.002 rows=1 loops=20)
+                          Cache Key: chunk.document_id
+                          Cache Mode: logical
+                          Hits: 6  Misses: 14  Evictions: 0  Overflows: 0  Memory Usage: 2kB
+                          Buffers: shared hit=28
+                          ->  Index Scan using document_index_jobs_pkey on document_index_jobs job  (cost=0.14..0.16 rows=1 width=16) (actual time=0.002..0.002 rows=1 loops=14)
+                                Index Cond: (document_id = chunk.document_id)
+                                Filter: (status = 'indexed'::text)
+                                Buffers: shared hit=28
+              ->  Memoize  (cost=0.15..0.17 rows=1 width=16) (actual time=0.001..0.001 rows=1 loops=20)
+                    Cache Key: chunk.document_id
+                    Cache Mode: logical
+                    Hits: 6  Misses: 14  Evictions: 0  Overflows: 0  Memory Usage: 2kB
+                    Buffers: shared hit=28
+                    ->  Index Scan using documents_pkey on documents document  (cost=0.14..0.16 rows=1 width=16) (actual time=0.001..0.001 rows=1 loops=14)
+                          Index Cond: (document_id = chunk.document_id)
+                          Filter: ((upload_check_at IS NULL) AND (status = 'completed'::text))
+                          Buffers: shared hit=28
+Planning:
+  Buffers: shared hit=21
+Planning Time: 0.296 ms
+Execution Time: 5.687 ms
+
+=== unknown lexical ===
+Limit  (cost=176.31..176.36 rows=20 width=20) (actual time=25.116..25.124 rows=20 loops=1)
+  Buffers: shared hit=165
+  CTE search
+    ->  Aggregate  (cost=1.90..1.91 rows=1 width=32) (actual time=0.019..0.020 rows=1 loops=1)
+          ->  Function Scan on unnest lexemes  (cost=0.00..0.07 rows=7 width=32) (actual time=0.003..0.004 rows=7 loops=1)
+  InitPlan 2
+    ->  CTE Scan on search  (cost=0.00..0.02 rows=1 width=32) (actual time=0.000..0.001 rows=1 loops=1)
+  InitPlan 3
+    ->  CTE Scan on search search_1  (cost=0.00..0.02 rows=1 width=32) (actual time=0.019..0.020 rows=1 loops=1)
+  InitPlan 4
+    ->  CTE Scan on search search_2  (cost=0.00..0.02 rows=1 width=32) (actual time=0.000..0.000 rows=1 loops=1)
+  ->  Sort  (cost=174.34..174.46 rows=50 width=20) (actual time=25.116..25.119 rows=20 loops=1)
+        Sort Key: (ts_rank(to_tsvector('simple'::regconfig, chunk.chunk_text), (InitPlan 2).col1)) DESC, chunk.chunk_id
+        Sort Method: top-N heapsort  Memory: 27kB
+        Buffers: shared hit=165
+        ->  Result  (cost=20.68..173.01 rows=50 width=20) (actual time=0.383..24.761 rows=2520 loops=1)
+              One-Time Filter: ((InitPlan 3).col1 IS NOT NULL)
+              Buffers: shared hit=165
+              ->  Hash Join  (cost=20.68..160.38 rows=50 width=134) (actual time=0.348..1.739 rows=2520 loops=1)
+                    Hash Cond: (chunk.document_id = document.document_id)
+                    Buffers: shared hit=165
+                    ->  Hash Join  (cost=17.38..156.94 rows=50 width=166) (actual time=0.327..1.328 rows=2520 loops=1)
+                          Hash Cond: (chunk.document_id = job.document_id)
+                          Buffers: shared hit=163
+                          ->  Bitmap Heap Scan on document_chunks chunk  (cost=13.08..152.50 rows=50 width=150) (actual time=0.309..0.774 rows=2520 loops=1)
+                                Recheck Cond: (to_tsvector('simple'::regconfig, chunk_text) @@ (InitPlan 4).col1)
+                                Heap Blocks: exact=145
+                                Buffers: shared hit=160
+                                ->  Bitmap Index Scan on ix_document_chunks_full_text  (cost=0.00..13.07 rows=50 width=0) (actual time=0.295..0.295 rows=2520 loops=1)
+                                      Index Cond: (to_tsvector('simple'::regconfig, chunk_text) @@ (InitPlan 4).col1)
+                                      Buffers: shared hit=15
+                          ->  Hash  (cost=3.65..3.65 rows=52 width=16) (actual time=0.015..0.015 rows=52 loops=1)
+                                Buckets: 1024  Batches: 1  Memory Usage: 11kB
+                                Buffers: shared hit=3
+                                ->  Seq Scan on document_index_jobs job  (cost=0.00..3.65 rows=52 width=16) (actual time=0.003..0.010 rows=52 loops=1)
+                                      Filter: (status = 'indexed'::text)
+                                      Buffers: shared hit=3
+                    ->  Hash  (cost=2.65..2.65 rows=52 width=16) (actual time=0.018..0.018 rows=52 loops=1)
+                          Buckets: 1024  Batches: 1  Memory Usage: 11kB
+                          Buffers: shared hit=2
+                          ->  Seq Scan on documents document  (cost=0.00..2.65 rows=52 width=16) (actual time=0.006..0.013 rows=52 loops=1)
+                                Filter: ((upload_check_at IS NULL) AND (status = 'completed'::text))
+                                Buffers: shared hit=2
+Planning:
+  Buffers: shared hit=21
+Planning Time: 0.324 ms
+Execution Time: 25.165 ms
