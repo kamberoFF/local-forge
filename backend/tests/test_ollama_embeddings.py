@@ -20,8 +20,49 @@ def clear_embedding_configuration(monkeypatch):
     monkeypatch.delenv("OLLAMA_EMBEDDING_REQUEST_TIMEOUT", raising=False)
 
 
+@pytest.fixture(params=["document", "question"])
+def embed_text(request):
+    if request.param == "question":
+        return OllamaEmbeddings.embed_question
+
+    async def embed_document(client, text):
+        return await client.embed_batch([text])
+
+    return embed_document
+
+
 def installed_model(digest=DIGEST):
     return httpx.Response(200, json={"models": [{"name": MODEL, "digest": digest}]})
+
+
+def test_question_uses_the_search_prompt_and_storage_precision(monkeypatch):
+    monkeypatch.setenv("OLLAMA_EMBEDDING_BASE_URL", "http://127.0.0.1:12345")
+    question = 'Къде? Set "truncate" to true.'
+    inputs = []
+
+    def respond(request):
+        assert request.url.host == "127.0.0.1"
+        assert request.url.port == 12345
+        if request.url.path == "/api/tags":
+            return installed_model()
+        assert request.method == "POST"
+        assert request.url.path == "/api/embed"
+        inputs.append(json.loads(request.content))
+        return httpx.Response(200, json={"model": MODEL, "embeddings": [[0.1] * 768]})
+
+    async def embed():
+        async with OllamaEmbeddings(transport=httpx.MockTransport(respond)) as client:
+            assert await client.embed_question(question) == (0.10000000149011612,) * 768
+
+    asyncio.run(embed())
+    assert inputs == [
+        {
+            "model": MODEL,
+            "input": [f"task: search result | query: {question}"],
+            "dimensions": 768,
+            "truncate": False,
+        }
+    ]
 
 
 def test_embedding_batch_verifies_pin_and_returns_vectors_in_input_order(monkeypatch):
@@ -85,7 +126,7 @@ def test_empty_and_oversized_batches_make_no_requests():
 
 
 @pytest.mark.parametrize("models", [[], [{"name": MODEL, "digest": "0" * 64}]])
-def test_missing_or_wrong_model_blocks_document_text(models):
+def test_missing_or_wrong_model_blocks_embedding(models, embed_text):
     def respond(request):
         assert request.method == "GET"
         assert request.url.path == "/api/tags"
@@ -97,7 +138,7 @@ def test_missing_or_wrong_model_blocks_document_text(models):
             with pytest.raises(
                 EmbeddingError, match="^embedding_model_mismatch$"
             ) as error:
-                await client.embed_batch(["private page text"])
+                await embed_text(client, "PRIVATE_TEXT_SENTINEL")
             assert not error.value.retryable
 
     asyncio.run(embed())
@@ -122,7 +163,23 @@ def test_verification_detects_model_change_after_embedding(monkeypatch):
     asyncio.run(embed())
 
 
-def test_embedding_has_a_total_request_deadline(monkeypatch):
+def test_question_rejects_a_vector_if_the_installed_model_changed():
+    model_digests = iter([DIGEST, "0" * 64])
+
+    def respond(request):
+        if request.url.path == "/api/tags":
+            return installed_model(next(model_digests))
+        return httpx.Response(200, json={"model": MODEL, "embeddings": [[1] * 768]})
+
+    async def embed():
+        async with OllamaEmbeddings(transport=httpx.MockTransport(respond)) as client:
+            with pytest.raises(EmbeddingError, match="^embedding_model_mismatch$"):
+                await client.embed_question("When does the reporting period start?")
+
+    asyncio.run(embed())
+
+
+def test_embedding_has_a_total_request_deadline(monkeypatch, embed_text):
     monkeypatch.setenv("OLLAMA_EMBEDDING_REQUEST_TIMEOUT", "0.05")
 
     async def respond(request):
@@ -136,44 +193,47 @@ def test_embedding_has_a_total_request_deadline(monkeypatch):
                 with pytest.raises(
                     EmbeddingError, match="^embedding_timeout$"
                 ) as error:
-                    await client.embed_batch(["page text"])
+                    await embed_text(client, "private text")
                 assert error.value.retryable
 
     asyncio.run(embed())
 
 
 @pytest.mark.parametrize(
-    ("upstream", "code", "retryable"),
+    ("upstream_response", "code", "retryable"),
     [
         pytest.param(
-            httpx.ConnectError("PROVIDER_SENTINEL"),
+            lambda: httpx.ConnectError("PROVIDER_SENTINEL"),
             "embedding_unavailable",
             True,
             id="connection",
         ),
         pytest.param(
-            httpx.ReadTimeout("PROVIDER_SENTINEL"),
+            lambda: httpx.ReadTimeout("PROVIDER_SENTINEL"),
             "embedding_timeout",
             True,
             id="read-timeout",
         ),
         pytest.param(
-            httpx.Response(503),
+            lambda: httpx.Response(503),
             "embedding_unavailable",
             True,
             id="temporary-server-error",
         ),
         pytest.param(
-            httpx.Response(400, text="PROVIDER_SENTINEL"),
+            lambda: httpx.Response(400, text="PROVIDER_SENTINEL"),
             "embedding_input_rejected",
             False,
             id="rejected-input",
         ),
         pytest.param(
-            httpx.Response(404), "embedding_model_mismatch", False, id="removed-model"
+            lambda: httpx.Response(404),
+            "embedding_model_mismatch",
+            False,
+            id="removed-model",
         ),
         pytest.param(
-            httpx.Response(
+            lambda: httpx.Response(
                 307, headers={"Location": "https://external.test/api/embed"}
             ),
             "embedding_invalid_response",
@@ -181,7 +241,7 @@ def test_embedding_has_a_total_request_deadline(monkeypatch):
             id="redirect",
         ),
         pytest.param(
-            httpx.Response(
+            lambda: httpx.Response(
                 200, json={"model": "PROVIDER_SENTINEL", "embeddings": [[1] * 768]}
             ),
             "embedding_model_mismatch",
@@ -189,13 +249,13 @@ def test_embedding_has_a_total_request_deadline(monkeypatch):
             id="wrong-response-model",
         ),
         pytest.param(
-            httpx.Response(200, text="PROVIDER_SENTINEL"),
+            lambda: httpx.Response(200, text="PROVIDER_SENTINEL"),
             "embedding_invalid_response",
             False,
             id="malformed-json",
         ),
         pytest.param(
-            httpx.Response(
+            lambda: httpx.Response(
                 200,
                 headers={"Content-Encoding": "gzip"},
                 stream=httpx.ByteStream(b"PROVIDER_SENTINEL"),
@@ -207,15 +267,16 @@ def test_embedding_has_a_total_request_deadline(monkeypatch):
     ],
 )
 def test_embedding_errors_are_classified_without_exposing_provider_data(
-    upstream, code, retryable, caplog
+    upstream_response, code, retryable, caplog, embed_text
 ):
     caplog.set_level(logging.INFO, logger="httpx")
-    document_text = "DOCUMENT_SENTINEL"
+    private_text = "QUESTION_SENTINEL"
 
     def respond(request):
         assert request.url.host == "127.0.0.1"
         if request.url.path == "/api/tags":
             return installed_model()
+        upstream = upstream_response()
         if isinstance(upstream, httpx.RequestError):
             raise upstream
         return upstream
@@ -223,15 +284,15 @@ def test_embedding_errors_are_classified_without_exposing_provider_data(
     async def embed():
         async with OllamaEmbeddings(transport=httpx.MockTransport(respond)) as client:
             with pytest.raises(EmbeddingError, match=f"^{code}$") as error:
-                await client.embed_batch([document_text])
+                await embed_text(client, private_text)
         assert error.value.retryable is retryable
         formatted_error = "".join(traceback.format_exception(error.value))
         assert "PROVIDER_SENTINEL" not in formatted_error
-        assert document_text not in formatted_error
+        assert private_text not in formatted_error
 
     asyncio.run(embed())
     assert "PROVIDER_SENTINEL" not in caplog.text
-    assert document_text not in caplog.text
+    assert private_text not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -246,7 +307,7 @@ def test_embedding_errors_are_classified_without_exposing_provider_data(
         pytest.param("[[" + "1e-100," * 767 + "0]]", id="rounds-to-all-zero"),
     ],
 )
-def test_embedding_rejects_invalid_storage_vectors(embeddings_json):
+def test_embedding_rejects_invalid_storage_vectors(embeddings_json, embed_text):
     def respond(request):
         if request.url.path == "/api/tags":
             return installed_model()
@@ -259,7 +320,7 @@ def test_embedding_rejects_invalid_storage_vectors(embeddings_json):
             with pytest.raises(
                 EmbeddingError, match="^embedding_invalid_response$"
             ) as error:
-                await client.embed_batch(["page text"])
+                await embed_text(client, "private text")
             assert not error.value.retryable
 
     asyncio.run(embed())

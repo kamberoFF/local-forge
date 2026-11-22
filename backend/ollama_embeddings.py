@@ -130,6 +130,15 @@ class OllamaEmbeddings:
         if len(texts) > MAX_EMBEDDING_BATCH_SIZE:
             raise EmbeddingError(EmbeddingErrorCode.INPUT_REJECTED)
         inputs = [f"title: none | text: {text}" for text in texts]
+        return await self._embed(inputs)
+
+    async def embed_question(self, question: str) -> tuple[float, ...]:
+        """Embed one question for search at storage precision."""
+        (vector,) = await self._embed([f"task: search result | query: {question}"])
+        await self.verify_model()
+        return vector
+
+    async def _embed(self, inputs: list[str]) -> list[tuple[float, ...]]:
         await self.verify_model()
         result = await self._request(
             "POST",
