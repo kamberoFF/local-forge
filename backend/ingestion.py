@@ -1,5 +1,6 @@
 import logging
 from binascii import Error as Base64Error
+from contextvars import ContextVar
 from functools import cache
 from time import monotonic
 from typing import Annotated
@@ -25,7 +26,7 @@ from pydantic import BeforeValidator, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from document_cursor import DocumentCursor
-from document_lifecycle import DocumentLifecycle, LifecycleService
+from document_lifecycle import DocumentLifecycle, DocumentTransition, LifecycleService
 from document_metrics import DocumentMetrics, UploadOutcome
 from document_models import (
     DocumentPage,
@@ -46,7 +47,20 @@ from documents import PDF_MULTIPART_OVERHEAD_BYTES, read_pdf_upload
 from pdf_runner import PdfRunnerError, PdfRunnerUnavailable
 
 _logger = logging.getLogger(__name__)
-_lifecycle = DocumentLifecycle(LifecycleService.API)
+_replay_metrics: ContextVar[DocumentMetrics | None] = ContextVar(
+    "_replay_metrics", default=None
+)
+
+
+def _observe_transition(transition: DocumentTransition) -> None:
+    metrics = _replay_metrics.get()
+    if metrics is not None:
+        metrics.observe_transition(transition)
+
+
+_lifecycle = DocumentLifecycle(
+    LifecycleService.API, observe_transition=_observe_transition
+)
 
 
 @cache
@@ -54,8 +68,8 @@ def get_document_store() -> DocumentStore:
     return DocumentStore(DatabaseSettings(), lifecycle=_lifecycle)
 
 
-def _request_store(request: Request) -> DocumentStore:
-    return getattr(request.state, "get_ingestion_store", get_document_store)()
+def _request_metrics(request: Request) -> DocumentMetrics | None:
+    return getattr(request.state, "document_metrics", None)
 
 
 @cache
@@ -105,9 +119,7 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
         file: Annotated[UploadFile, File()], response: Response, request: Request
     ) -> DocumentSummary:
         started_at = monotonic()
-        metrics: DocumentMetrics | None = getattr(
-            request.state, "document_metrics", None
-        )
+        metrics = _request_metrics(request)
         outcome: UploadOutcome = "unavailable"
         reserved = False
         try:
@@ -122,7 +134,7 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
                 raise HTTPException(status_code=422, detail="The filename is invalid.")
 
             document_id = uuid4()
-            store = _request_store(request)
+            store = get_document_store()
             storage = get_document_storage()
             store.reserve_upload(document_id, file.filename, len(data))
             reserved = True
@@ -146,7 +158,6 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
                     _logger.warning("Upload duration metric unavailable.")
 
     def list_documents(
-        request: Request,
         limit: Annotated[int, Query(ge=1, le=100)] = 25,
         cursor: Annotated[
             str | None, Query(min_length=1, max_length=256, pattern=r"^[A-Za-z0-9_-]+$")
@@ -159,7 +170,7 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
                 status_code=422, detail="Invalid document cursor."
             ) from exc
         try:
-            return _request_store(request).list_documents(limit, after)
+            return get_document_store().list_documents(limit, after)
         except (ValidationError, SQLAlchemyError) as exc:
             raise _service_unavailable(exc) from exc
 
@@ -172,10 +183,10 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
 
     @router.get("/{document_id}")
     def document_status(
-        document_id: UUID, response: Response, request: Request
+        document_id: UUID, response: Response
     ) -> FailedDocumentStatus | DocumentSummary:
         try:
-            summary = _request_store(request).get(document_id)
+            summary = get_document_store().get(document_id)
         except (ValidationError, SQLAlchemyError) as exc:
             raise _service_unavailable(exc) from exc
         if summary is None:
@@ -188,7 +199,8 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
         document_id: UUID, replay: ReplayRequest, response: Response, request: Request
     ) -> DocumentSummary:
         try:
-            summary = _request_store(request).replay(document_id, replay.failure_token)
+            with _replay_metrics.set(_request_metrics(request)):
+                summary = get_document_store().replay(document_id, replay.failure_token)
         except ReplayConflict as exc:
             raise HTTPException(
                 status_code=409, detail="This failure is no longer eligible for replay."
@@ -201,9 +213,9 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
         return summary
 
     @router.get("/{document_id}/extraction")
-    def document_extraction(document_id: UUID, request: Request) -> ExtractedDocument:
+    def document_extraction(document_id: UUID) -> ExtractedDocument:
         try:
-            result = _request_store(request).get_extraction(document_id)
+            result = get_document_store().get_extraction(document_id)
         except (ValidationError, SQLAlchemyError) as exc:
             raise _service_unavailable(exc) from exc
         if result is None:
@@ -223,13 +235,12 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
     def page_preview(
         document_id: UUID,
         page_number: Annotated[int, BeforeValidator(_validate_page_number), Path(ge=1)],
-        request: Request,
     ) -> Response:
         try:
             png = render_document_page(
                 document_id,
                 page_number,
-                store=_request_store(request),
+                store=get_document_store(),
                 get_storage=get_document_storage,
                 max_upload_bytes=max_upload_bytes,
                 timeout_seconds=settings.extraction_timeout_seconds,

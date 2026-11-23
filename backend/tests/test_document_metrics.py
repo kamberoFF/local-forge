@@ -1,7 +1,9 @@
+import logging
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
     ExportMetricsServiceRequest,
@@ -11,6 +13,7 @@ from opentelemetry.proto.metrics.v1.metrics_pb2 import (
 )
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from pydantic import ValidationError
 from requests import Response, Session
 
 from document_lifecycle import DocumentTransition, LifecycleEvent, LifecycleService
@@ -60,7 +63,8 @@ def test_upload_records_only_handler_outcomes(monkeypatch):
 
     store = Store()
     monkeypatch.setattr("main.open_document_metrics", open_metrics)
-    monkeypatch.setattr("ingestion._request_store", lambda request: store)
+    monkeypatch.setattr("ingestion.get_document_store", lambda: store)
+    monkeypatch.delenv("POSTGRES_PASSWORD", raising=False)
     monkeypatch.setattr("ingestion.get_document_storage", Storage)
 
     try:
@@ -207,3 +211,41 @@ def test_otlp_exports_cumulative_samples_with_only_process_identity(monkeypatch)
         "local-forge-extraction-worker",
     ]
     assert len(instance_ids) == len(services)
+
+
+@pytest.mark.parametrize("failure", ["receiver", "transport"])
+def test_failed_otlp_export_logs_fixed_diagnostic(monkeypatch, caplog, failure):
+    sentinel = "sensitive-otlp-value"
+    monkeypatch.setenv(
+        "LOCAL_FORGE_OTLP_METRICS_ENDPOINT",
+        f"http://127.0.0.1:9090/v1/metrics?secret={sentinel}",
+    )
+
+    def fail_request(self, **kwargs):
+        if failure == "transport":
+            raise ValueError(sentinel)
+        response = Response()
+        response.status_code = 400
+        response.reason = sentinel
+        response._content = sentinel.encode()
+        return response
+
+    monkeypatch.setattr(Session, "request", fail_request)
+    with caplog.at_level(logging.WARNING):
+        with open_document_metrics(LifecycleService.API, MetricsSettings()) as metrics:
+            assert metrics is not None
+            metrics.record_upload("accepted", 0.05)
+
+    assert sentinel not in caplog.text
+    assert "OTLP metrics export unavailable." in caplog.messages
+
+
+def test_invalid_metrics_endpoint_hides_configured_value(monkeypatch):
+    sentinel = "sensitive-otlp-value"
+    monkeypatch.setenv("LOCAL_FORGE_OTLP_METRICS_ENDPOINT", f"invalid {sentinel}")
+
+    with pytest.raises(ValidationError) as error:
+        MetricsSettings()
+
+    assert "otlp_metrics_endpoint" in str(error.value)
+    assert sentinel not in str(error.value)

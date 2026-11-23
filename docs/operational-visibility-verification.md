@@ -68,12 +68,24 @@ All five records contain the returned document ID. The claim, finish, and notifi
 
 ## Exercise recovery and duplicate delivery
 
-Use a separate empty Compose project with the schema at head. From `backend`, run the tests with the corresponding environment file. The tests start their own extraction worker.
+Prepare a separate Compose project with its own database, empty volumes, and dedicated host ports. Copy the environment template to `operational-tests.env`, set credentials and ports for this project, leave `LOCAL_FORGE_OTLP_METRICS_ENDPOINT` unset, and set `LOCAL_FORGE_BACKLOG_OBSERVER_ENABLED=false`. This keeps test activity out of the operator's Prometheus data. The tests start their own extraction worker.
+
+From the repository root, start the test services and upgrade the schema.
+
+```powershell
+$tests = @('-p', 'local-forge-operational-tests', '--env-file', 'operational-tests.env',
+    '-f', 'compose.yaml', '-f', 'compose.ingestion.yaml')
+docker compose @tests up -d --wait postgres-pgvector minio rabbitmq
+Set-Location backend
+uv run --locked --env-file ../operational-tests.env alembic upgrade head
+```
+
+From `backend`, run the targeted tests in a shell with no `LOCAL_FORGE_OTLP_METRICS_ENDPOINT` override.
 
 ```powershell
 $env:DOCUMENTS_RUN_INTEGRATION = '1'
 $env:DOCUMENTS_RUN_INDEX_SCHEMA_INTEGRATION = '1'
-uv run --locked --env-file ../operational.env pytest -q tests/test_ingestion_integration.py tests/test_document_index_schema_integration.py tests/test_document_metrics.py tests/test_document_backlog.py
+uv run --locked --env-file ../operational-tests.env pytest -q tests/test_ingestion_integration.py tests/test_document_index_schema_integration.py tests/test_document_metrics.py tests/test_document_worker.py tests/test_document_backlog.py
 ```
 
 The ingestion tests interrupt an upload after MinIO stores its original. Recovery completes extraction under the reserved ID and preserves the request timestamp. The tests expire a claim, verify that its owner cannot publish, and match the retry's next dispatch ID to the new claim. They verify that duplicate and stale deliveries leave the attempt count and transition records unchanged. A malformed delivery emits a fixed diagnostic. The captured logs omit the broker body, an injected storage exception, the PDF filename, page text, and metadata. [Ingestion tests](../backend/tests/test_ingestion_integration.py)
@@ -86,7 +98,7 @@ The PostgreSQL metric test completes an undated request restored from the old sc
 
 Use your operator stack. Record the Prometheus histogram counts and retry counters before and after each case. Sum the series for each `outcome` or `kind` across process instances. Use a six-second cutoff in the backlog freshness query for the three-second sample interval. [Metric names and backlog query](../README.md#enable-local-document-metrics)
 
-1. Replay the invalid PDF using its confirmed `failure_token`. Expect HTTP `202` and the same document ID. When it fails again, check that the replay counter and failed histogram count each increase by one. Match the old notification dispatch to the replay, and the replay's new dispatch to the next claim.
+1. Wait for Prometheus to show the initial failure, then stop the extraction worker. Replay the invalid PDF using its confirmed `failure_token`. Expect HTTP `202` and the same document ID. Start the worker again and wait for the next failure. Check that the replay counter and failed histogram count each increase by one and that the worker has a new `instance` label. Match the old notification dispatch to the replay, and the replay's new dispatch to the next claim.
 2. From the repository root, run `docker compose @stack stop rabbitmq`. Upload three valid PDFs and expect HTTP `202` for each. In the isolated MinIO bucket, save and remove the originals of two uploads. Wait for `pending_extraction` to reach three. Run `docker compose @stack up -d rabbitmq`. Restore one missing original after attempt 1 returns to pending and before the next claim. Expect completion on attempt 1 for the untouched upload and attempt 2 for the restored upload. Expect the remaining upload to fail on attempt 3 with `processing_unavailable` and a confirmed notification. Check that the automatic retry counter increases by three and the backlog returns to zero.
 3. Run `docker compose @stack stop postgres-pgvector`. Check that the last-success timestamp stays fixed and the freshness query returns no series after the cutoff. A new upload returns HTTP `503`. Run `docker compose @stack up -d --wait postgres-pgvector`. Check that the timestamp advances and the four counts return. To test startup, start an API against the unavailable database with empty Prometheus data. Neither backlog series appears before the first successful snapshot.
 4. Run `docker compose @stack stop prometheus`. Upload a valid PDF and wait for extraction to complete. Wait at least two export intervals, then run `docker compose @stack up -d --wait prometheus`. Check that fresh cumulative samples include the completion.
@@ -155,7 +167,7 @@ Execution Time: 2.419 ms
 
 ## Run the backend checks
 
-Use an isolated stack with no standalone workers attached. From `backend`, run the full backend suite with the PostgreSQL, MinIO, and RabbitMQ integration cases enabled.
+Use the isolated test stack and its metrics-disabled environment file. Run the full backend suite from `backend` with the PostgreSQL, MinIO, and RabbitMQ integration cases enabled. Keep standalone workers stopped.
 
 ```powershell
 $env:DOCUMENTS_RUN_INTEGRATION = '1'
@@ -163,10 +175,10 @@ $env:DOCUMENTS_RUN_INDEX_SCHEMA_INTEGRATION = '1'
 $env:DOCUMENTS_RUN_INDEX_CLI_INTEGRATION = '1'
 $env:DOCUMENTS_RUN_INDEX_WORKER_INTEGRATION = '1'
 $env:DOCUMENTS_RUN_RETRIEVAL_INTEGRATION = '1'
-uv run --locked --env-file ../operational.env pytest -q -W error::DeprecationWarning
-uv run --locked --env-file ../operational.env alembic check
+uv run --locked --env-file ../operational-tests.env pytest -q -W error::DeprecationWarning
+uv run --locked --env-file ../operational-tests.env alembic check
 uv run --locked ruff check
 uv run --locked ruff format --check
 ```
 
-The full isolated suite passed 201 tests with 11 optional tests skipped. After the PostgreSQL metric test was added, all eight schema integration tests passed in a separate run. Alembic found no outstanding upgrade operations. Ruff lint and format checks passed for 63 files.
+The final isolated suite passed 206 tests with 11 optional tests skipped. The live outage checks passed again with the review fixes applied. Alembic found no outstanding upgrade operations. Ruff lint and format checks passed.

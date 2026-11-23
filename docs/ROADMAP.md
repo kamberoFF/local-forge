@@ -19,7 +19,7 @@
 - Verified upload recovery, expired leases, automatic retries, replay, and duplicate or stale deliveries. The migration preserved existing extractions and left historical request timestamps unknown. Lifecycle records and metric series omitted the exercised document contents and credentials.
 - Stopped RabbitMQ, PostgreSQL, and Prometheus in separate checks. RabbitMQ recovery drained three pending extractions. PostgreSQL recovery restored fresh counts. Extraction completed while Prometheus was unavailable, and cumulative metrics resumed after recovery.
 - Timed 30 synthetic uploads before instrumentation and 30 with telemetry enabled. All 60 completed without failed requests. The enabled histogram counted 30 completed extractions. On 10,000 rows, the backlog query took a median of 1.723 ms and its four counts matched Prometheus.
-- Passed 201 backend tests with 11 optional cases skipped. All eight schema integration tests passed after adding the PostgreSQL metric regression. Alembic and Ruff checks passed.
+- Passed 206 backend tests with 11 optional cases skipped. Alembic and Ruff checks passed.
 
 See the [operator verification and baseline](operational-visibility-verification.md) for the failure trace, reproduction steps, and measurements.
 
