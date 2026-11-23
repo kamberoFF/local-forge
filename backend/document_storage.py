@@ -52,6 +52,14 @@ class DocumentStorage:
         except (MinioException, HTTPError, OSError) as exc:
             raise DocumentStorageError("Could not store the original PDF.") from exc
 
+    def remove_original(self, document_id: UUID) -> None:
+        try:
+            self._client.remove_object(self._bucket, f"{document_id}.pdf")
+        except (MinioException, HTTPError, OSError, ParseError, ValueError) as exc:
+            if isinstance(exc, S3Error) and exc.code in {"NoSuchKey", "NoSuchBucket"}:
+                return
+            raise DocumentStorageError("Could not remove the original PDF.") from exc
+
     def has_original(self, document_id: UUID, byte_size: int) -> bool:
         try:
             original = self._client.stat_object(self._bucket, f"{document_id}.pdf")

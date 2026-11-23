@@ -86,6 +86,24 @@ class DocumentLifecycle:
             {"document_id": str(document_id)},
         )
 
+    def original_cleanup_failed(self, document_id: UUID, attempt: int) -> None:
+        self._write(
+            "original_cleanup_failed",
+            datetime.now(UTC),
+            {
+                "document_id": str(document_id),
+                "attempt": attempt,
+                "error_code": "storage_unavailable",
+            },
+        )
+
+    def original_cleanup_completed(self, document_id: UUID, attempt: int) -> None:
+        self._write(
+            "original_cleanup_completed",
+            datetime.now(UTC),
+            {"document_id": str(document_id), "attempt": attempt},
+        )
+
     def invalid_job_message(self) -> None:
         self._write(
             "invalid_job_message",

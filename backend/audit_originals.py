@@ -1,4 +1,4 @@
-"""Report stored PDF keys with no matching document, without changing either service."""
+"""Report stored PDF keys with no matching upload or pending cleanup."""
 
 import sys
 from collections.abc import Iterator

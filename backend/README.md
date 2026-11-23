@@ -78,6 +78,12 @@ uv run --locked --env-file ../.env python -m document_index retry $documentId --
 
 A successful retry returns a `pending` summary with zero attempts. You can schedule a retry during a RabbitMQ outage. The worker dispatches the pending job when it reconnects. Both commands exit nonzero and report errors on standard error. If a retry is rejected, run `status` again to see the current state and token.
 
+## Delete a document
+
+`DELETE /api/documents/{document_id}` returns `202 Accepted` once the confirmed upload and its processed data have been removed and original cleanup is queued. Poll the URL in `Location`. It returns `200` with `{"status":"pending"}` while the original is still awaiting cleanup, `204` after cleanup, or `409` if the document still exists. An upload reservation awaiting confirmation cannot be deleted. Repeating a delete returns the same `202` while cleanup is pending and `204` once it is complete.
+
+The extraction worker checks for cleanup independently of RabbitMQ. It polls once per second when idle and reserves each task for up to 30 seconds before contacting MinIO. MinIO failures retry after 2, 4, 8, 16, and 32 seconds, then every 60 seconds until completion. If the worker is interrupted, another worker can try again after the lease expires. An absent original or bucket completes cleanup.
+
 ## Stored originals audit
 
 From `backend/`, use the existing PostgreSQL and MinIO environment settings to run the audit.
@@ -86,7 +92,7 @@ From `backend/`, use the existing PostgreSQL and MinIO environment settings to r
 uv run --locked --env-file ../.env python -m audit_originals
 ```
 
-The audit lists one canonical PDF key per line when the object has no matching document row. Pending upload reservations protect their originals. An empty or absent bucket produces no output. The audit leaves objects and document rows intact. On an incomplete scan, it exits nonzero and reports the failure on standard error. Treat any keys printed during that run as partial results.
+The audit lists one canonical PDF key per line when the object has no matching document row or pending cleanup. Pending upload reservations protect their originals. An empty or absent bucket produces no output. The audit leaves objects and document rows intact. On an incomplete scan, it exits nonzero and reports the failure on standard error. Treat any keys printed during that run as partial results.
 
 ## Synchronous PDF extraction
 

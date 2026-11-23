@@ -46,6 +46,29 @@ def _recover_upload(
         raise
 
 
+def _cleanup_original(store: DocumentStore, storage: DocumentStorage) -> bool:
+    lease = store.reserve_cleanup()
+    if lease is None:
+        return False
+    try:
+        storage.remove_original(lease.document_id)
+    except DocumentStorageError:
+        store.retry_cleanup(lease)
+    else:
+        store.complete_cleanup(lease)
+    return True
+
+
+async def _run_cleanup(store: DocumentStore, storage: DocumentStorage) -> None:
+    while True:
+        try:
+            if await asyncio.to_thread(_cleanup_original, store, storage):
+                continue
+        except SQLAlchemyError:
+            _logger.warning("Original cleanup database unavailable. Retrying.")
+        await asyncio.sleep(1)
+
+
 def process_document(
     store: DocumentStore,
     storage: DocumentStorage,
@@ -120,6 +143,30 @@ async def _run_session(
         await delivery.ack()
 
 
+async def _run_extraction(
+    store: DocumentStore,
+    storage: DocumentStorage,
+    settings: WorkerSettings,
+    documents: DocumentSettings,
+    lifecycle: DocumentLifecycle,
+) -> None:
+    while True:
+        try:
+            await asyncio.to_thread(_recover_upload, store, storage, lifecycle)
+            async with await connect_broker(settings) as connection:
+                await _run_session(connection, store, storage, documents, lifecycle)
+        except (
+            AMQPError,
+            ChannelInvalidStateError,
+            OSError,
+            SQLAlchemyError,
+        ) as exc:
+            _logger.warning(
+                "Worker connection interrupted (%s). Retrying.", type(exc).__name__
+            )
+        await asyncio.sleep(2)
+
+
 async def _run_worker() -> None:
     settings = WorkerSettings()
     documents = DocumentSettings()
@@ -132,21 +179,11 @@ async def _run_worker() -> None:
         )
         store = DocumentStore(settings, lifecycle=lifecycle)
         storage = DocumentStorage(settings)
-        while True:
-            try:
-                await asyncio.to_thread(_recover_upload, store, storage, lifecycle)
-                async with await connect_broker(settings) as connection:
-                    await _run_session(connection, store, storage, documents, lifecycle)
-            except (
-                AMQPError,
-                ChannelInvalidStateError,
-                OSError,
-                SQLAlchemyError,
-            ) as exc:
-                _logger.warning(
-                    "Worker connection interrupted (%s). Retrying.", type(exc).__name__
-                )
-            await asyncio.sleep(2)
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(_run_cleanup(store, storage))
+            tasks.create_task(
+                _run_extraction(store, storage, settings, documents, lifecycle)
+            )
 
 
 if __name__ == "__main__":
