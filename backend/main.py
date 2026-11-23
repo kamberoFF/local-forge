@@ -1,16 +1,14 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from functools import cache
 
 from fastapi import FastAPI
 
 from chat import router as chat_router
 from document_answers import router as document_answers_router
 from document_backlog import BacklogSettings, open_backlog_observer
-from document_lifecycle import DocumentLifecycle, LifecycleService
+from document_lifecycle import LifecycleService
 from document_metrics import MetricsSettings, open_document_metrics
-from document_settings import DatabaseSettings, DocumentSettings
-from document_store import DocumentStore
+from document_settings import DocumentSettings
 from documents import create_documents_router
 from ingestion import create_ingestion_router
 
@@ -22,19 +20,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[dict[str, object]]:
             yield {}
             return
 
-        lifecycle = DocumentLifecycle(
-            LifecycleService.API, observe_transition=metrics.observe_transition
-        )
-
-        @cache
-        def get_ingestion_store() -> DocumentStore:
-            return DocumentStore(DatabaseSettings(), lifecycle=lifecycle)
-
         with open_backlog_observer(metrics.meter, BacklogSettings()):
-            yield {
-                "document_metrics": metrics,
-                "get_ingestion_store": get_ingestion_store,
-            }
+            yield {"document_metrics": metrics}
 
 
 app = FastAPI(title="Local Forge", lifespan=lifespan)

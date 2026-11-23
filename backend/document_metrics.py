@@ -1,5 +1,7 @@
+import logging
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -13,6 +15,8 @@ from opentelemetry.sdk.metrics import (
 )
 from opentelemetry.sdk.metrics.export import (
     AggregationTemporality,
+    MetricExportResult,
+    MetricsData,
     PeriodicExportingMetricReader,
 )
 from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation
@@ -29,17 +33,56 @@ _SERVICE_NAMES = {
     LifecycleService.API: "local-forge-api",
     LifecycleService.WORKER: "local-forge-extraction-worker",
 }
+_OTLP_LOGGERS = (
+    OTLPMetricExporter.__module__,
+    "opentelemetry.exporter.otlp.common.http",
+    "opentelemetry.exporter.otlp.proto.http._common",
+    "opentelemetry.util.re",
+    "urllib3.connectionpool",
+    "urllib3.util.retry",
+)
+_otlp_operation = ContextVar("_otlp_operation", default=False)
+_logger = logging.getLogger(__name__)
 
 UploadOutcome = Literal["accepted", "rejected", "unavailable"]
 
 
 class MetricsSettings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="LOCAL_FORGE_")
+    model_config = SettingsConfigDict(
+        env_prefix="LOCAL_FORGE_", hide_input_in_errors=True
+    )
 
     otlp_metrics_endpoint: HttpUrl | None = None
     metrics_export_interval_seconds: Annotated[
         float, Field(gt=0, allow_inf_nan=False)
     ] = 5
+
+
+class _OtlpLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not _otlp_operation.get():
+            return True
+        if record.levelno < logging.WARNING:
+            return False
+        record.msg = "OTLP metrics export unavailable."
+        record.args = ()
+        record.exc_info = record.exc_text = record.stack_info = None
+        return True
+
+
+class _SafeOtlpMetricExporter(OTLPMetricExporter):
+    def export(
+        self,
+        metrics_data: MetricsData,
+        timeout_millis: float | None = 10_000,
+        **kwargs,
+    ) -> MetricExportResult:
+        with _otlp_operation.set(True):
+            try:
+                return super().export(metrics_data, timeout_millis, **kwargs)
+            except Exception:
+                _logger.warning("OTLP metrics export unavailable.")
+                return MetricExportResult.FAILURE
 
 
 class DocumentMetrics:
@@ -84,32 +127,39 @@ def open_document_metrics(
         yield None
         return
 
-    exporter = OTLPMetricExporter(
-        endpoint=str(settings.otlp_metrics_endpoint),
-        timeout=_EXPORT_TIMEOUT_SECONDS,
-        preferred_temporality={
-            Counter: AggregationTemporality.CUMULATIVE,
-            Histogram: AggregationTemporality.CUMULATIVE,
-        },
-        preferred_aggregation={Histogram: ExplicitBucketHistogramAggregation()},
-    )
-    reader = PeriodicExportingMetricReader(
-        exporter,
-        export_interval_millis=settings.metrics_export_interval_seconds * 1000,
-        export_timeout_millis=_EXPORT_TIMEOUT_SECONDS * 1000,
-    )
-    provider = MeterProvider(
-        metric_readers=[reader],
-        resource=Resource(
-            {
-                "service.name": _SERVICE_NAMES[service],
-                "service.instance.id": str(uuid4()),
-            }
-        ),
-        exemplar_filter=AlwaysOffExemplarFilter(),
-        shutdown_on_exit=False,
-    )
-    try:
+    with ExitStack() as stack:
+        # The SDK and HTTP transport can log receiver text, exceptions, or URLs.
+        log_filter = _OtlpLogFilter()
+        for name in _OTLP_LOGGERS:
+            logger = logging.getLogger(name)
+            logger.addFilter(log_filter)
+            stack.callback(logger.removeFilter, log_filter)
+
+        with _otlp_operation.set(True):
+            exporter = _SafeOtlpMetricExporter(
+                endpoint=str(settings.otlp_metrics_endpoint),
+                timeout=_EXPORT_TIMEOUT_SECONDS,
+                preferred_temporality={
+                    Counter: AggregationTemporality.CUMULATIVE,
+                    Histogram: AggregationTemporality.CUMULATIVE,
+                },
+                preferred_aggregation={Histogram: ExplicitBucketHistogramAggregation()},
+            )
+        reader = PeriodicExportingMetricReader(
+            exporter,
+            export_interval_millis=settings.metrics_export_interval_seconds * 1000,
+            export_timeout_millis=_EXPORT_TIMEOUT_SECONDS * 1000,
+        )
+        provider = MeterProvider(
+            metric_readers=[reader],
+            resource=Resource(
+                {
+                    "service.name": _SERVICE_NAMES[service],
+                    "service.instance.id": str(uuid4()),
+                }
+            ),
+            exemplar_filter=AlwaysOffExemplarFilter(),
+            shutdown_on_exit=False,
+        )
+        stack.callback(provider.shutdown, timeout_millis=5000)
         yield DocumentMetrics(provider.get_meter("local_forge.documents"))
-    finally:
-        provider.shutdown(timeout_millis=5000)

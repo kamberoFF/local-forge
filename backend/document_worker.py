@@ -37,12 +37,13 @@ def _recover_upload(
         return
     document_id, byte_size = upload
     try:
-        stored = storage.has_original(document_id, byte_size)
+        if storage.has_original(document_id, byte_size):
+            store.confirm_upload(document_id)
     except DocumentStorageError:
         lifecycle.upload_unavailable(document_id)
-        return
-    if stored:
-        store.confirm_upload(document_id)
+    except SQLAlchemyError:
+        lifecycle.upload_unavailable(document_id)
+        raise
 
 
 def process_document(
