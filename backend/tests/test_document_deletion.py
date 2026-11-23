@@ -26,6 +26,19 @@ def test_deletion_status_rejects_invalid_id_without_caching():
     assert response.headers["cache-control"] == "no-store"
 
 
+def test_openapi_requires_only_the_pending_deletion_status():
+    schema = app.openapi()
+    statuses = schema["paths"]["/api/documents/{document_id}/deletion"]["get"][
+        "responses"
+    ]
+    reference = statuses["200"]["content"]["application/json"]["schema"]["$ref"]
+    model = schema["components"]["schemas"][reference.rsplit("/", 1)[-1]]
+    assert model["additionalProperties"] is False
+    assert model["required"] == ["status"]
+    assert set(model["properties"]) == {"status"}
+    assert model["properties"]["status"]["const"] == "pending"
+
+
 def test_deletion_status_handles_unavailable_database_without_caching(monkeypatch):
     monkeypatch.setenv("POSTGRES_PASSWORD", "deletion-status-test")
     monkeypatch.setenv("POSTGRES_HOST", "127.0.0.1")

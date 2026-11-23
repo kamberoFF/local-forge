@@ -78,6 +78,31 @@ def _extraction(document_id, page_text):
     )
 
 
+def test_cleanup_downgrade_preserves_pending_work(index_database):
+    engine, config = index_database
+    command.upgrade(config, "0006_document_cleanup")
+    document_id = uuid4()
+    with engine.begin() as connection:
+        connection.execute(
+            text("INSERT INTO document_cleanup (document_id) VALUES (:id)"),
+            {"id": document_id},
+        )
+
+    with pytest.raises(DBAPIError, match="original cleanup is pending"):
+        command.downgrade(config, "0005_extraction_request")
+
+    with engine.begin() as connection:
+        assert (
+            connection.exec_driver_sql(
+                "SELECT document_id FROM document_cleanup"
+            ).scalar_one()
+            == document_id
+        )
+        connection.exec_driver_sql("DELETE FROM document_cleanup")
+    command.downgrade(config, "0005_extraction_request")
+    assert not inspect(engine).has_table("document_cleanup")
+
+
 def test_delete_cascades_after_migration_and_excludes_the_document_from_search(
     index_database,
 ):

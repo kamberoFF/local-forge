@@ -132,15 +132,22 @@ test('confirms the filename as text and keeps the upload available after a faile
   expect(deleteCount).toBe(2);
 });
 
-test('keeps a separate selection and filters a stale collection response after acceptance', async () => {
+test('resumes accepted cleanup on revisits and keeps late responses out of other selections', async () => {
   window.history.replaceState(null, '', `/?document=${id}`);
   const completed = { ...document, status: 'completed', page_count: 1 };
   const otherId = '0f9c4494-6974-4702-8890-eec63296a5dd';
   const other = { ...completed, document_id: otherId, filename: 'other.pdf', page_count: 2 };
   const deletion = Promise.withResolvers<Response>();
   const delayedPage = Promise.withResolvers<Response>();
+  const deletionPath = `${statusPath}/deletion`;
+  let cleanupComplete = false;
   const fetchDocument = stubDocuments((path, init) => {
     if (init.method === 'DELETE') return deletion.promise;
+    if (path === deletionPath) {
+      return cleanupComplete
+        ? new Response(null, { status: 204 })
+        : Response.json({ status: 'pending' });
+    }
     if (path === statusPath) return Response.json(completed);
     if (path.endsWith(otherId)) return Response.json(other);
     if (path.includes('?cursor=')) return delayedPage.promise;
@@ -158,7 +165,7 @@ test('keeps a separate selection and filters a stale collection response after a
   expect(await view.findByText('2 pages extracted')).toBeInTheDocument();
 
   deletion.resolve(new Response(null, {
-    status: 202, headers: { Location: `${statusPath}/deletion` },
+    status: 202, headers: { Location: deletionPath },
   }));
   await waitFor(() => expect(view.queryByRole('link', { name: 'sample.pdf' })).toBeNull());
   delayedPage.resolve(Response.json({ items: [completed], next_cursor: null }));
@@ -170,6 +177,55 @@ test('keeps a separate selection and filters a stale collection response after a
   expect(window.location.search).toBe(`?document=${otherId}`);
   expect(fetchDocument.mock.calls.filter(([, request]) => request.method === 'DELETE'))
     .toEqual([[statusPath, expect.anything()]]);
+
+  window.history.back();
+  expect(await view.findByText('This document is unavailable.')).toBeInTheDocument();
+  expect(await view.findByText('Original PDF cleanup is pending.')).toBeInTheDocument();
+  await waitFor(() => expect(fetchDocument.mock.calls.filter(([path]) => path === deletionPath))
+    .toHaveLength(1));
+
+  fireEvent.click(view.getByRole('link', { name: 'other.pdf' }));
+  expect(await view.findByText('2 pages extracted')).toBeInTheDocument();
+  cleanupComplete = true;
+  window.history.back();
+  expect(await view.findByText('Document deleted and original PDF removed.')).toBeInTheDocument();
+  expect(view.getByText('This document is unavailable.')).toBeInTheDocument();
+
+  fireEvent.click(view.getByRole('link', { name: 'other.pdf' }));
+  expect(await view.findByText('2 pages extracted')).toBeInTheDocument();
+  window.history.back();
+  expect(await view.findByText('Document deleted and original PDF removed.')).toBeInTheDocument();
+  expect(fetchDocument.mock.calls.filter(([path]) => path === deletionPath)).toHaveLength(2);
+});
+
+test('reports accepted cleanup after returning while the delete request is in flight', async () => {
+  window.history.replaceState(null, '', `/?document=${id}`);
+  const completed = { ...document, status: 'completed', page_count: 1 };
+  const deletion = Promise.withResolvers<Response>();
+  const deletionPath = `${statusPath}/deletion`;
+  const fetchDocument = stubDocuments((path, init) => {
+    if (init.method === 'DELETE') return deletion.promise;
+    if (path === deletionPath) return Response.json({ status: 'pending' });
+    return Response.json(path === statusPath
+      ? completed
+      : { items: [completed], next_cursor: null });
+  });
+
+  const view = renderDocuments();
+  enableDialog(view);
+  fireEvent.click(await view.findByRole('button', { name: 'Delete document' }));
+  fireEvent.click(await view.findByRole('button', { name: 'Delete permanently' }));
+  fireEvent.click(view.getByRole('link', { name: 'Home' }));
+  await waitFor(() => expect(view.queryByRole('button', { name: 'Deleting document…' })).toBeNull());
+  window.history.back();
+  expect(await view.findByRole('button', { name: 'Deleting document…' })).toBeDisabled();
+
+  deletion.resolve(new Response(null, {
+    status: 202, headers: { Location: deletionPath },
+  }));
+  expect(await view.findByText('Original PDF cleanup is pending.')).toBeInTheDocument();
+  expect(view.getByText('This document is unavailable.')).toBeInTheDocument();
+  expect(fetchDocument.mock.calls.filter(([path]) => path === deletionPath)).toHaveLength(1);
 });
 
 test('uploads a PDF, follows its persisted status, and preserves the link', async () => {

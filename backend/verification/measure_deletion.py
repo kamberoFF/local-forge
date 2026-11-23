@@ -8,9 +8,11 @@ from uuid import UUID
 
 import httpx
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 
 from document_settings import IngestionSettings
-from document_storage import DocumentStorage
+from document_storage import DocumentStorage, DocumentStorageError
 
 POLL_SECONDS = 0.1
 SAMPLE_NAMES = (
@@ -28,6 +30,37 @@ COUNTS = text(
 ORIGINAL = text(
     "SELECT byte_size FROM documents WHERE document_id = :id AND upload_check_at IS NULL"
 )
+FIXTURE_COUNTS = text(
+    "SELECT (SELECT count(*) FROM documents), (SELECT count(*) FROM document_chunks)"
+)
+TRIAL_ERRORS = (
+    DocumentStorageError,
+    SQLAlchemyError,
+    httpx.HTTPError,
+    ValueError,
+    TimeoutError,
+)
+
+
+def verify_fixture(api: httpx.Client, engine: Engine) -> None:
+    with engine.connect() as db:
+        documents, chunks = db.execute(FIXTURE_COUNTS).one()
+    if (documents, chunks) != (52, 10_000):
+        raise ValueError(
+            f"Expected 52 fixture documents and 10000 chunks, "
+            f"found {documents} documents and {chunks} chunks."
+        )
+    warm = api.get("/api/documents")
+    if warm.status_code != 200:
+        raise ValueError(f"Collection warm-up returned HTTP {warm.status_code}.")
+
+
+def failure_message(error: Exception) -> str:
+    if isinstance(error, SQLAlchemyError):
+        return f"{type(error).__name__}: Could not verify the PostgreSQL rows."
+    if isinstance(error, httpx.HTTPError):
+        return f"{type(error).__name__}: Could not reach the document API."
+    return f"{type(error).__name__}: {error}"
 
 
 def measure(api: httpx.Client, document_id: UUID) -> tuple[float, float, int]:
@@ -74,29 +107,31 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("manifest", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--api", default="http://127.0.0.1:18087")
+    parser.add_argument("--api", required=True)
     args = parser.parse_args()
-    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+        targets = [
+            (name, UUID(manifest[name]["id"]), manifest[name]["chunks"])
+            for name in SAMPLE_NAMES
+        ]
+    except OSError, KeyError, TypeError, AttributeError, ValueError:
+        parser.error(
+            "Expected a readable retrieval fixture manifest with all sample documents."
+        )
+
     settings = IngestionSettings()
     engine = create_engine(settings.database_url, hide_parameters=True)
     storage = DocumentStorage(settings)
     samples = []
     try:
-        with engine.connect() as db:
-            assert (
-                db.exec_driver_sql("SELECT count(*) FROM document_chunks").scalar_one()
-                == 10_000
-            )
-            assert (
-                db.exec_driver_sql("SELECT count(*) FROM documents").scalar_one() == 52
-            )
         with httpx.Client(base_url=args.api, timeout=10) as api:
-            warm = api.get("/api/documents")
-            assert warm.status_code == 200
-            for name in SAMPLE_NAMES:
-                entry = manifest[name]
-                document_id = UUID(entry["id"])
-                chunks = entry["chunks"]
+            fixture_failure = None
+            try:
+                verify_fixture(api, engine)
+            except TRIAL_ERRORS as error:
+                fixture_failure = failure_message(error)
+            for name, document_id, chunks in targets:
                 parameters = {"id": document_id}
                 sample = {
                     "filename": name,
@@ -104,27 +139,41 @@ def main() -> None:
                     "chunks": chunks,
                 }
                 samples.append(sample)
+                if fixture_failure is not None:
+                    sample["failure"] = f"Fixture check failed. {fixture_failure}"
+                    print(json.dumps(sample), flush=True)
+                    continue
+
                 try:
                     with engine.connect() as db:
-                        assert db.execute(COUNTS, parameters).one() == (1, 1, chunks, 0)
+                        counts = db.execute(COUNTS, parameters).one()
+                        expected = (1, 1, chunks, 0)
+                        if counts != expected:
+                            raise ValueError(
+                                f"Before deletion, expected row counts {expected}, "
+                                f"found {counts}."
+                            )
                         byte_size = db.execute(ORIGINAL, parameters).scalar_one()
-                    assert storage.has_original(document_id, byte_size)
+                    if not storage.has_original(document_id, byte_size):
+                        raise ValueError("Original PDF was missing before deletion.")
                     delete_ms, cleanup_ms, polls = measure(api, document_id)
                     with engine.connect() as db:
-                        assert db.execute(COUNTS, parameters).one() == (0, 0, 0, 0)
-                    assert not storage.has_original(document_id, byte_size)
+                        counts = db.execute(COUNTS, parameters).one()
+                    if counts != (0, 0, 0, 0):
+                        raise ValueError(
+                            f"After deletion, expected no rows, found {counts}."
+                        )
+                    if storage.has_original(document_id, byte_size):
+                        raise ValueError(
+                            "Original PDF was still present after cleanup."
+                        )
                     sample.update(
                         delete_ms=round(delete_ms, 3),
                         cleanup_ms=round(cleanup_ms, 3),
                         polls=polls,
                     )
-                except (
-                    AssertionError,
-                    httpx.HTTPError,
-                    ValueError,
-                    TimeoutError,
-                ) as error:
-                    sample["failure"] = f"{type(error).__name__}: {error}"
+                except TRIAL_ERRORS as error:
+                    sample["failure"] = failure_message(error)
                 print(json.dumps(sample), flush=True)
         result = {
             "poll_interval_ms": round(POLL_SECONDS * 1_000),

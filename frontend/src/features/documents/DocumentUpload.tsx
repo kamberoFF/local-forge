@@ -12,8 +12,11 @@ import {
   replayDocument,
   uploadPdf,
 } from './api';
-import type { DocumentPage, DocumentStatus, DocumentSummary } from './api';
+import type { DeletionStatus, DocumentPage, DocumentStatus, DocumentSummary } from './api';
 import DocumentCollection, { statusLabels } from './DocumentCollection';
+
+const POLL_INTERVAL_MS = 1500;
+const DOCUMENT_UNAVAILABLE = 'This document is unavailable.';
 
 const failureMessages: ReadonlyMap<string, string> = new Map([
   ['empty', 'The PDF is empty.'],
@@ -46,7 +49,7 @@ type StatusMonitor = {
   timer?: ReturnType<typeof setTimeout>;
 };
 type CleanupMonitor = Pick<StatusMonitor, 'controller' | 'timer'>;
-type DeletionFeedback = 'submitting' | 'failed' | 'pending' | 'status-error' | 'completed';
+type DeletionFeedback = DeletionStatus | 'submitting' | 'failed' | 'status-error';
 type CollectionRequest = {
   controller: AbortController;
   updates: Map<string, DocumentSummary>;
@@ -71,10 +74,9 @@ export default function DocumentUpload() {
   const [deletionFeedback, setDeletionFeedback] = createSignal<DeletionFeedback>();
   let upload: AbortController | undefined;
   let currentSelection: string | undefined;
-  let selectionRevision = 0;
   const monitors = new Map<string, StatusMonitor>();
   const deletions = new Map<string, AbortController>();
-  const removedIds = new Set<string>();
+  const acceptedDeletions = new Map<string, DeletionStatus>();
   let cleanupMonitor: CleanupMonitor | undefined;
   let replay: AbortController | undefined;
   let collectionRequest: CollectionRequest | undefined;
@@ -98,7 +100,7 @@ export default function DocumentUpload() {
       if (signal.aborted) return;
       setPage((previous) => {
         const items = next.items
-          .filter((item) => !removedIds.has(item.document_id))
+          .filter((item) => !acceptedDeletions.has(item.document_id))
           .map((item) => request.updates.get(item.document_id) ?? item);
         return {
           items: cursor === null ? items : [...previous.items, ...items],
@@ -158,7 +160,7 @@ export default function DocumentUpload() {
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof DocumentApiError && error.status === 404) {
-        if (currentSelection === id) setStatusError('This document is unavailable.');
+        if (currentSelection === id) setStatusError(DOCUMENT_UNAVAILABLE);
         stopMonitoring(id);
         return;
       }
@@ -166,7 +168,7 @@ export default function DocumentUpload() {
         setStatusError('Could not check processing status. Retrying…');
       }
     }
-    monitor.timer = setTimeout(() => void poll(id, monitor), 1500);
+    monitor.timer = setTimeout(() => void poll(id, monitor), POLL_INTERVAL_MS);
   }
 
   function startMonitoring(id: string, followUntilFinished = false) {
@@ -210,6 +212,7 @@ export default function DocumentUpload() {
       if (signal.aborted) return;
       setDeletionFeedback(status);
       if (status === 'completed') {
+        acceptedDeletions.set(id, status);
         stopCleanupMonitoring();
         return;
       }
@@ -217,7 +220,18 @@ export default function DocumentUpload() {
       if (signal.aborted) return;
       setDeletionFeedback('status-error');
     }
-    monitor.timer = setTimeout(() => void pollCleanup(id, monitor), 1500);
+    monitor.timer = setTimeout(() => void pollCleanup(id, monitor), POLL_INTERVAL_MS);
+  }
+
+  function showAcceptedDeletion(id: string, status: DeletionStatus) {
+    setDocument(undefined);
+    setStatusError(DOCUMENT_UNAVAILABLE);
+    setDeletionFeedback(status);
+    if (status === 'pending') {
+      const monitor = { controller: new AbortController() };
+      cleanupMonitor = monitor;
+      void pollCleanup(id, monitor);
+    }
   }
 
   async function submitDeletion() {
@@ -225,7 +239,6 @@ export default function DocumentUpload() {
     if (!target) return;
     const id = target.document_id;
     if (id !== currentSelection || deletions.has(id)) return;
-    const revision = selectionRevision;
     const controller = new AbortController();
     const { signal } = controller;
     deletions.set(id, controller);
@@ -235,7 +248,7 @@ export default function DocumentUpload() {
     try {
       const status = await deleteDocument(id, signal);
       if (signal.aborted) return;
-      removedIds.add(id);
+      acceptedDeletions.set(id, status);
       stopMonitoring(id);
       setPage((previous) => ({
         ...previous,
@@ -245,22 +258,10 @@ export default function DocumentUpload() {
       replay?.abort();
       replay = undefined;
       setReplaying(false);
-      setDocument(undefined);
-      if (selectionRevision !== revision) {
-        setDeletionFeedback(undefined);
-        setStatusError('This document is unavailable.');
-        return;
-      }
-      setStatusError('');
-      setDeletionFeedback(status);
-      if (status === 'pending') {
-        const monitor = { controller: new AbortController() };
-        cleanupMonitor = monitor;
-        void pollCleanup(id, monitor);
-      }
+      showAcceptedDeletion(id, status);
     } catch {
       if (!signal.aborted && currentSelection === id) {
-        setDeletionFeedback(selectionRevision === revision ? 'failed' : undefined);
+        setDeletionFeedback('failed');
       }
     } finally {
       deletions.delete(id);
@@ -276,21 +277,21 @@ export default function DocumentUpload() {
       stopMonitoring(currentSelection);
     }
     currentSelection = id;
-    selectionRevision++;
     closeConfirmation();
     stopCleanupMonitoring();
-    setDeletionFeedback(id && deletions.has(id) ? 'submitting' : undefined);
     replay?.abort();
     replay = undefined;
     setReplaying(false);
     setReplayError(false);
+    const deletionStatus = id ? acceptedDeletions.get(id) : undefined;
+    if (id && deletionStatus) {
+      showAcceptedDeletion(id, deletionStatus);
+      return;
+    }
+    setDeletionFeedback(id && deletions.has(id) ? 'submitting' : undefined);
     setStatusError('');
     setDocument(accepted);
-    if (id && removedIds.has(id)) {
-      setStatusError('This document is unavailable.');
-    } else if (id) {
-      startMonitoring(id, accepted !== undefined);
-    }
+    if (id) startMonitoring(id, accepted !== undefined);
   }
 
   createEffect(selectedId, (id) => {
