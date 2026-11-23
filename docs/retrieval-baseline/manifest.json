@@ -1,0 +1,262 @@
+{
+  "Archive handbook.pdf": {
+    "id": "344c3d6f-b456-4584-a098-08bb1e2a7dc3",
+    "sha256": "1723d7829f48b48f4f85d4ca3db7ec900b585dd35bec605aa6e48049cf88e3c4",
+    "chunks": 2
+  },
+  "Terrapin field guide.pdf": {
+    "id": "fa899b2f-0281-4bae-9770-e6a13c1b3c29",
+    "sha256": "e205c2891b34428cbbaa4fe6cd320b3e39bdaf05d044a10466d0ad55b57be523",
+    "chunks": 2
+  },
+  "Field journal 01.pdf": {
+    "id": "f6c9186f-09a5-41b8-92ee-11245c88509e",
+    "sha256": "9ecfd5e7fe1d5c514164febcf355d08b3d8bcb047170b26d10c209b72908f97e",
+    "chunks": 200
+  },
+  "Field journal 02.pdf": {
+    "id": "43cbc5bc-a7d4-486f-9706-b4266c96197c",
+    "sha256": "15a2605d649d26eab154bd1c312a00a301588b14ee9925ff88c5bbaa5ff7633a",
+    "chunks": 200
+  },
+  "Field journal 03.pdf": {
+    "id": "034d58c2-009a-4404-ae1a-9e9450fd9d3e",
+    "sha256": "7f0f2cd2ad6daa2f8fbd567251d84e854f1da0ff74ee70a9100dc491dfd01e9b",
+    "chunks": 200
+  },
+  "Field journal 04.pdf": {
+    "id": "6ee36727-3f18-4dfe-b735-dffea093aa62",
+    "sha256": "b1941864a2dde2097be2f76b6c7e431a9697d91307fd160858f41a8a035fffe0",
+    "chunks": 200
+  },
+  "Field journal 05.pdf": {
+    "id": "32a41958-9ffc-47e4-8535-8f181b3903df",
+    "sha256": "0670dfa5f1fca20340d69ba7570936f3d88498fc9677e8140c6b59c7a26976f3",
+    "chunks": 200
+  },
+  "Field journal 06.pdf": {
+    "id": "78635bf8-09ee-48ab-842a-fe50b970fefd",
+    "sha256": "44350db3993435f0de316f10e0752cb3436d97e271523745213e23fca5d6f52b",
+    "chunks": 200
+  },
+  "Field journal 07.pdf": {
+    "id": "91b075b9-1dda-4809-ac9d-bf74b4bc1142",
+    "sha256": "db8a281684df0305abd62bfbba67ffa52916858ce87b924bcf81c37d8613fd17",
+    "chunks": 200
+  },
+  "Field journal 08.pdf": {
+    "id": "b615f079-be62-4b9f-8955-fedc9762891f",
+    "sha256": "211b6bb1f95da8a2cfc5742e435abd20c32e46414d29807245fc0087ca993829",
+    "chunks": 200
+  },
+  "Field journal 09.pdf": {
+    "id": "55a74c48-e0a9-4a97-ac1b-78fbf10a50d0",
+    "sha256": "8d2f39409d1a4e1578f40da6dd3168fe5becc28415e7af99de04ad3fc61516f6",
+    "chunks": 200
+  },
+  "Field journal 10.pdf": {
+    "id": "79a424de-7a49-4ba0-86db-567c2aa5d657",
+    "sha256": "ebdbdc8177538f5d6ee68bc697be7d0960f1d3dd9268a419f7d6298fcb36aab3",
+    "chunks": 200
+  },
+  "Field journal 11.pdf": {
+    "id": "c3fb2743-94bc-4e71-96d6-bb7dd103fee5",
+    "sha256": "cc07fcde0dcd2f06f06edf090777af0cea9c82fe6e8375d4745b1312c95f246e",
+    "chunks": 200
+  },
+  "Field journal 12.pdf": {
+    "id": "81e9239d-fbbc-41b7-9107-373fbb5f569d",
+    "sha256": "35ac08da24f4a45c7c5bf5043e0569201979b4006a2ce570960dfda19b01a4f7",
+    "chunks": 200
+  },
+  "Field journal 13.pdf": {
+    "id": "49f7c03d-9e53-43d7-b17e-498cd4c76617",
+    "sha256": "065089927ec44061a964f42434ce13b1a7b072175cf01c209d568198384231b7",
+    "chunks": 200
+  },
+  "Field journal 14.pdf": {
+    "id": "4f90a0b3-7770-432a-9682-b8a37d316e0f",
+    "sha256": "99bab1dbb9cf9dfb384d71d8298fd88cf37f3c11333533fb5747eaffb1113e66",
+    "chunks": 200
+  },
+  "Field journal 15.pdf": {
+    "id": "e6227798-1a26-44e6-81b6-1cad93e9a7a0",
+    "sha256": "dcf72be67ff50b7a3cc5651efeb37f745256b2d233bca83d17c75a115f645274",
+    "chunks": 200
+  },
+  "Field journal 16.pdf": {
+    "id": "2d5c2eca-ba3f-456a-8fdc-6c69553a7eca",
+    "sha256": "a580ef3192c55b57573b170d597f33a396bbbaa0164260e01d48333fd1fd3357",
+    "chunks": 200
+  },
+  "Field journal 17.pdf": {
+    "id": "af71fca6-dd2b-4298-bfc5-755fd0ed6148",
+    "sha256": "54172a60e485de67326afaafdb5c7f5f3186f8b3989aca2a19060ae08c42f6fb",
+    "chunks": 200
+  },
+  "Field journal 18.pdf": {
+    "id": "52dd435c-a086-44af-8831-75b3275f674d",
+    "sha256": "cf58415512ac85f5e83e4232d8e794c0e5cbba985070cb801198b60e9054eb83",
+    "chunks": 200
+  },
+  "Field journal 19.pdf": {
+    "id": "42ff03cf-051e-467d-97cc-7b957456dd4c",
+    "sha256": "948fd7e99724b463984f0d05c185d9afa4a223f471130962f8436acffc00e54f",
+    "chunks": 200
+  },
+  "Field journal 20.pdf": {
+    "id": "6288b4bf-09b5-4bc4-bb49-3bb138ea5634",
+    "sha256": "aff9ae9381daa799cc173c934faec5b90c54fb0dd74585c38980818461fb559a",
+    "chunks": 200
+  },
+  "Field journal 21.pdf": {
+    "id": "2b8ec7db-d83b-48b4-a3e4-97982d435312",
+    "sha256": "5e45436cf15ff6e6baa275c1976e33f4cef9bcb4e5653264a40989da52e7ccac",
+    "chunks": 200
+  },
+  "Field journal 22.pdf": {
+    "id": "2fefa2f8-bd31-4848-b59c-4285ac9f3881",
+    "sha256": "10b21b114f14f7190fc7e511252ec0f47f1868d2b77c3ff21981c528bdcf736c",
+    "chunks": 200
+  },
+  "Field journal 23.pdf": {
+    "id": "cdd9351b-5969-4453-8000-0ca80a7e0768",
+    "sha256": "574d701603cf5ab04c988e6f7350be51b0b1d3714eb4d61c8021b8bf05ad09ea",
+    "chunks": 200
+  },
+  "Field journal 24.pdf": {
+    "id": "2a9fc13f-58e0-4358-8625-ab13a386454f",
+    "sha256": "9dfccfc5e220199c449412eb29e95694b033ff8a319b5074b372174fc146ded6",
+    "chunks": 200
+  },
+  "Field journal 25.pdf": {
+    "id": "1a28efff-179f-401d-aaf5-5be3100987b2",
+    "sha256": "bfa052b4e7cc2d3d99828319e1bc9db5af83472301edb27442d46609082917f4",
+    "chunks": 200
+  },
+  "Field journal 26.pdf": {
+    "id": "68afde62-227e-4a69-ba30-cffbf290a4f5",
+    "sha256": "af21dec809eb4918fb57ad1f1ab58bf43739c22f68e697dde2b0127ecbea57ce",
+    "chunks": 200
+  },
+  "Field journal 27.pdf": {
+    "id": "808b3fa6-9aba-464f-8054-a146d93f15c8",
+    "sha256": "4b38fac02fbe8333cc012aeace47e86511063c164aad11e2b2486be2b369d9c3",
+    "chunks": 200
+  },
+  "Field journal 28.pdf": {
+    "id": "b4111509-548e-4364-aa4c-d7b33a7bfaec",
+    "sha256": "9e377c15ea10bdd597e6ad061f1d402cfb39133d58c64effa9f19e6b6d0ce8a5",
+    "chunks": 200
+  },
+  "Field journal 29.pdf": {
+    "id": "bd4a69ec-f332-49d1-b22d-abc0076a91c0",
+    "sha256": "01aa14de490b8f2c536a281392f35b99524e18676acd62fa6da28a5df86bb01c",
+    "chunks": 200
+  },
+  "Field journal 30.pdf": {
+    "id": "6bc045b4-f896-43a9-8667-89b11d3e5934",
+    "sha256": "6b141b4ccd27b74fa47f22656b75bd4897d5384fadd13facd1ebbf6727cc518f",
+    "chunks": 200
+  },
+  "Field journal 31.pdf": {
+    "id": "d733a403-c597-4856-b547-3b90b99d12a6",
+    "sha256": "7d16241bc90639eb52a3618d8166873586b04693aa0aaabede90e6558062cae8",
+    "chunks": 200
+  },
+  "Field journal 32.pdf": {
+    "id": "40130210-c989-4786-a20b-2c5c5eeff10c",
+    "sha256": "0073c5052045366111ab896f5a014972ec1dc69ad4ebb922cbf4085e368d1b9f",
+    "chunks": 200
+  },
+  "Field journal 33.pdf": {
+    "id": "a2bd7382-4964-497c-a54b-5e46c6d5d731",
+    "sha256": "fcd170228fcf40dff454c7ea44d792d995207b20935adbe158f79c851b4f7b42",
+    "chunks": 200
+  },
+  "Field journal 34.pdf": {
+    "id": "24bf68aa-459c-4738-870b-8cd1cd6892a1",
+    "sha256": "fdf7e3584dc26b537b477c547492d5e1e1ecb4a1e1a8a2850a1ba88875c988f9",
+    "chunks": 200
+  },
+  "Field journal 35.pdf": {
+    "id": "595c5628-b6e6-4ec3-8260-94d23e92f7f6",
+    "sha256": "ad53a87aa7fab178c4a82ab2c091754145d6b4640c31fdb0c406cc8652a4d607",
+    "chunks": 200
+  },
+  "Field journal 36.pdf": {
+    "id": "f2820b64-fbeb-4470-a6e3-afdf5511c97a",
+    "sha256": "e52cd5f52d5e7f179c7daf13844fe7ef0511899d3112de41d061ddf8397dea10",
+    "chunks": 200
+  },
+  "Field journal 37.pdf": {
+    "id": "e01db5a6-b804-450b-b6e2-4c29e9363cf2",
+    "sha256": "ddfab48eb2a60cd65b5af66ae9df135abc35c2850a94508c4fbf965720debf88",
+    "chunks": 200
+  },
+  "Field journal 38.pdf": {
+    "id": "563e4a61-23d6-4b49-976d-a4ada025b1a1",
+    "sha256": "c7e4d4434cccce6482a98cda21c9a3261351d747cb53337f947a33eb06aba63d",
+    "chunks": 200
+  },
+  "Field journal 39.pdf": {
+    "id": "6754f873-7586-4fa0-9120-7efd5ada68ee",
+    "sha256": "33a5b041a8c9fbd7b18f1f5ebf34bebe6a14933d80ef41126e61ad6919507105",
+    "chunks": 200
+  },
+  "Field journal 40.pdf": {
+    "id": "f5e4369a-a3ba-4e87-89b3-4cb5ed8e67ae",
+    "sha256": "abdc91adbfd2a0b3cadca600072d9c43e160708f0e9e49984b20ff6608621759",
+    "chunks": 200
+  },
+  "Field journal 41.pdf": {
+    "id": "bfec119d-e465-4cfe-9084-53e76f9d4083",
+    "sha256": "919faff6f5d5786e1230d5e806552186713e1c2ab595ea4c7a5e22690af5e810",
+    "chunks": 200
+  },
+  "Field journal 42.pdf": {
+    "id": "265ad263-df20-4c85-b726-2196e45eabde",
+    "sha256": "4ab07a6243c1449033b1f00cdf190a48a2c3b2e1c6d2e6502c85d89f07583b51",
+    "chunks": 200
+  },
+  "Field journal 43.pdf": {
+    "id": "45355153-2333-41cf-8e1a-19ec6a26af45",
+    "sha256": "fd2d3a0e78625d6868c78bf180d9e49efe0f05ecd5d0f751956182db4d2cc137",
+    "chunks": 200
+  },
+  "Field journal 44.pdf": {
+    "id": "66f96566-1923-4136-9ad7-5a1ccbd4fc30",
+    "sha256": "f9124786027e87c3d3eb080d0ace12bd2681516231c944e9d68668e2182b98e7",
+    "chunks": 200
+  },
+  "Field journal 45.pdf": {
+    "id": "baa5ee2b-8cb2-4d82-b5f9-7e002eb014f0",
+    "sha256": "bb54935328ff56730575cde9c9f13b566da360d91392bc5a899d28dc5f6b7801",
+    "chunks": 200
+  },
+  "Field journal 46.pdf": {
+    "id": "1acc9996-78c2-4e8c-ae1c-0443aab47279",
+    "sha256": "21e197d2e8b58e6799eeec3e231f60e2694561e59a6b29af97bf9eae519ad54f",
+    "chunks": 200
+  },
+  "Field journal 47.pdf": {
+    "id": "43736318-c360-41bf-8fa2-03445499e352",
+    "sha256": "05caf5471867704187ecaf06d1cd119764c0a3de06b06f3102448e22c0fdb033",
+    "chunks": 200
+  },
+  "Field journal 48.pdf": {
+    "id": "b6352665-50bf-403d-8fc3-409684e82b5a",
+    "sha256": "60f3cfaa777c281984d3c00e9066da02bb604bc12c4755596bc09693d85fd13c",
+    "chunks": 200
+  },
+  "Field journal 49.pdf": {
+    "id": "dfd56a48-0ace-431f-b05f-d536151915ee",
+    "sha256": "7be711a30a1951e1a5662efa90c38b6051e967881e06c1be15990f8f7c0ce86b",
+    "chunks": 200
+  },
+  "Field journal 50.pdf": {
+    "id": "7ad340e8-6179-4b07-b894-2561eb8618ee",
+    "sha256": "6e4e289e4c73c355e62a7dbd7533b7dacaea783ed7df6a32dc4769ac9a9ee30e",
+    "chunks": 196
+  }
+}

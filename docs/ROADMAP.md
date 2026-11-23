@@ -8,11 +8,23 @@
 - Durable asynchronous PDF processing. MinIO stores originals, RabbitMQ delivers jobs, and PostgreSQL records progress and results. SolidJS displays processing status. See the design and verification below.
 - Document collection and recovery. The Documents page lists saved uploads and lets an operator inspect and replay a failure. A read-only audit reports stored originals with no matching document row.
 - Page-aware chunking and indexing. The indexing worker saves deterministic page chunks, local embeddings, and source coordinates. Operators can check status and retry failed jobs from the CLI.
+- Retrieval and cited answers. Hybrid retrieval ranks indexed chunks, Ollama streams grounded answers, and citations open the original PDF page.
 
 ## Upcoming milestones
 
-1. Retrieval and cited answers. Add hybrid retrieval and stream an Ollama answer grounded in indexed documents. Add page previews for citation targets. Accept when known queries retrieve expected sources and citations navigate to the original page.
-2. Operational visibility. Instrument ingestion latency, retries, and backlog across API and worker. Accept when a failed document can be traced from upload to terminal outcome through its document ID.
+1. Operational visibility. Instrument ingestion latency, retries, and backlog across API and worker. Accept when a failed document can be traced from upload to terminal outcome through its document ID.
+
+## Retrieval and cited answers
+
+### Acceptance and verification
+
+- Uploaded 52 synthetic PDFs and let both workers publish 10,000 chunks. Exact, paraphrased, and Bulgarian questions cited their expected pages. Citation IDs and offsets matched PostgreSQL and the saved extraction. An out-of-corpus question returned insufficient evidence.
+- Followed a streamed citation in Chrome. The PNG matched the original page on navigation and reload, and the answer stayed open in its original tab. A blank page matched its original raster. An instruction-like excerpt produced only valid same-origin citation links.
+- Verified the cosine HNSW and full-text GIN candidate plans under production planner settings. Recorded 30 warm and three model-cold live answers with their citations, previews, and model residency. The warm median to first validated paragraph was 839 ms on the RTX 4050 Laptop GPU.
+- Passed 191 backend tests against the isolated stack, including the existing chat contract. Eleven optional cases were skipped. Both live embedding smoke tests passed separately. Alembic and Ruff checks passed.
+- Passed 21 frontend tests, lint, TypeScript checks, and the production build.
+
+See [retrieval verification and measurements](retrieval-verification.md) for the reproduction steps, baseline, and observed recall limit.
 
 ## Page-aware chunking and indexing
 
