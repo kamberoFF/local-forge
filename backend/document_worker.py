@@ -10,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from document_broker import connect_broker as connect_broker
 from document_broker import publish_message
 from document_lifecycle import DocumentLifecycle, LifecycleService
+from document_metrics import MetricsSettings, open_document_metrics
 from document_models import (
     DeadLetter,
     ExtractedDocument,
@@ -26,10 +27,11 @@ from pdf_runner import PdfRunnerError, PdfRunnerUnavailable, run_pdf_extraction
 WORK_QUEUE = "local-forge.documents.extract"
 DEAD_LETTER_QUEUE = "local-forge.documents.dead"
 _logger = logging.getLogger(__name__)
-_lifecycle = DocumentLifecycle(LifecycleService.WORKER)
 
 
-def _recover_upload(store: DocumentStore, storage: DocumentStorage) -> None:
+def _recover_upload(
+    store: DocumentStore, storage: DocumentStorage, lifecycle: DocumentLifecycle
+) -> None:
     upload = store.reserve_upload_check()
     if upload is None:
         return
@@ -37,7 +39,7 @@ def _recover_upload(store: DocumentStore, storage: DocumentStorage) -> None:
     try:
         stored = storage.has_original(document_id, byte_size)
     except DocumentStorageError:
-        _lifecycle.upload_unavailable(document_id)
+        lifecycle.upload_unavailable(document_id)
         return
     if stored:
         store.confirm_upload(document_id)
@@ -77,6 +79,7 @@ async def _run_session(
     store: DocumentStore,
     storage: DocumentStorage,
     settings: DocumentSettings,
+    lifecycle: DocumentLifecycle,
 ) -> None:
     channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
     work = await channel.declare_queue(WORK_QUEUE, durable=True, timeout=10)
@@ -87,7 +90,7 @@ async def _run_session(
     _logger.info("Listening for PDF processing jobs.")
 
     while not channel.is_closed:
-        await asyncio.to_thread(_recover_upload, store, storage)
+        await asyncio.to_thread(_recover_upload, store, storage, lifecycle)
         await asyncio.to_thread(store.recover_expired)
         dispatch = await asyncio.to_thread(store.reserve_dispatch)
         if dispatch is not None:
@@ -107,7 +110,7 @@ async def _run_session(
         try:
             message = JobMessage.model_validate_json(delivery.body)
         except ValidationError:
-            _lifecycle.invalid_job_message()
+            lifecycle.invalid_job_message()
             await publish_message(
                 channel, DEAD_LETTER_QUEUE, b'{"error_code":"invalid_job_message"}'
             )
@@ -119,18 +122,30 @@ async def _run_session(
 async def _run_worker() -> None:
     settings = WorkerSettings()
     documents = DocumentSettings()
-    store = DocumentStore(settings, lifecycle=_lifecycle)
-    storage = DocumentStorage(settings)
-    while True:
-        try:
-            await asyncio.to_thread(_recover_upload, store, storage)
-            async with await connect_broker(settings) as connection:
-                await _run_session(connection, store, storage, documents)
-        except (AMQPError, ChannelInvalidStateError, OSError, SQLAlchemyError) as exc:
-            _logger.warning(
-                "Worker connection interrupted (%s). Retrying.", type(exc).__name__
-            )
-        await asyncio.sleep(2)
+    with open_document_metrics(LifecycleService.WORKER, MetricsSettings()) as metrics:
+        lifecycle = DocumentLifecycle(
+            LifecycleService.WORKER,
+            observe_transition=metrics.observe_transition
+            if metrics is not None
+            else None,
+        )
+        store = DocumentStore(settings, lifecycle=lifecycle)
+        storage = DocumentStorage(settings)
+        while True:
+            try:
+                await asyncio.to_thread(_recover_upload, store, storage, lifecycle)
+                async with await connect_broker(settings) as connection:
+                    await _run_session(connection, store, storage, documents, lifecycle)
+            except (
+                AMQPError,
+                ChannelInvalidStateError,
+                OSError,
+                SQLAlchemyError,
+            ) as exc:
+                _logger.warning(
+                    "Worker connection interrupted (%s). Retrying.", type(exc).__name__
+                )
+            await asyncio.sleep(2)
 
 
 if __name__ == "__main__":
