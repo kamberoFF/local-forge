@@ -21,7 +21,7 @@ export default defineConfig(({ mode }) => {
     ],
     server: {
       port: 3000,
-      proxy: { '/api': apiTarget },
+      proxy: { '/api': { target: apiTarget, changeOrigin: false } },
     },
     test: {
       environment: 'jsdom',
