@@ -110,7 +110,7 @@ From the repository root, start Prometheus on loopback.
 docker compose -f compose.yaml -f compose.metrics.yaml up -d prometheus
 ```
 
-Set `LOCAL_FORGE_OTLP_METRICS_ENDPOINT=http://127.0.0.1:9090/api/v1/otlp/v1/metrics` in `.env`, then restart the API and extraction worker. If you set `PROMETHEUS_PORT`, use the same port in the endpoint. Metrics are off by default.
+Set `LOCAL_FORGE_OTLP_METRICS_ENDPOINT=http://127.0.0.1:9090/api/v1/otlp/v1/metrics` and `LOCAL_FORGE_BACKLOG_OBSERVER_ENABLED=true` in `.env`, then restart the API and extraction worker. If you set `PROMETHEUS_PORT`, use the same port in the endpoint. Metrics are off by default.
 
 Each process exports cumulative observations every five seconds by default. Set `LOCAL_FORGE_METRICS_EXPORT_INTERVAL_SECONDS` to change the interval. Each export has a two-second timeout and runs in the background. Prometheus can go offline while the API and worker continue processing documents.
 
@@ -121,6 +121,27 @@ Open `http://127.0.0.1:9090/query` and query the series below. The `job` label i
 | `local_forge_upload_handler_duration_seconds_count` | `outcome` is `accepted`, `rejected`, or `unavailable`. |
 | `local_forge_extraction_duration_seconds_count` | `outcome` is `completed` or `failed`. |
 | `local_forge_extraction_retries_total` | `kind` is `automatic` or `replay`. |
+| `local_forge_extraction_backlog` | `state` is `awaiting_upload_confirmation`, `pending_extraction`, `claimed_extraction`, or `awaiting_failure_notification`. |
+| `local_forge_extraction_backlog_last_success_timestamp_seconds` | Unix time of the last successful snapshot. |
+
+### Extraction backlog
+
+Set `LOCAL_FORGE_BACKLOG_OBSERVER_ENABLED=true` for exactly one API process per database. If you run multiple API processes, give the designated observer its own environment and leave the setting false for the other processes. Use one server worker for the designated observer because all workers under the same server inherit its environment.
+
+The observer samples immediately and waits ten seconds after each attempt by default. Set `LOCAL_FORGE_BACKLOG_SAMPLE_INTERVAL_SECONDS` to change that interval. Each sample uses a separate PostgreSQL connection and a read-only statement outside request handling, with a two-second connection deadline and a two-second statement deadline.
+
+Run this query to show the latest observer's four counts while its last successful snapshot is less than 20 seconds old. If you change the sample interval, replace `20` with twice the configured interval in seconds.
+
+```promql
+local_forge_extraction_backlog{job="local-forge-api"}
+and on (job, instance)
+(
+  topk(1, local_forge_extraction_backlog_last_success_timestamp_seconds{job="local-forge-api"})
+  > (time() - 20)
+)
+```
+
+A successful empty sample returns four zeroes. The query returns no series before the first successful sample or once the snapshot expires. During a database outage the timestamp retains the last successful value. After PostgreSQL recovers, the next successful sample advances the timestamp and restores the counts.
 
 ## Run document indexing
 

@@ -6,6 +6,7 @@ from fastapi import FastAPI
 
 from chat import router as chat_router
 from document_answers import router as document_answers_router
+from document_backlog import BacklogSettings, open_backlog_observer
 from document_lifecycle import DocumentLifecycle, LifecycleService
 from document_metrics import MetricsSettings, open_document_metrics
 from document_settings import DatabaseSettings, DocumentSettings
@@ -29,7 +30,11 @@ async def lifespan(_: FastAPI) -> AsyncIterator[dict[str, object]]:
         def get_ingestion_store() -> DocumentStore:
             return DocumentStore(DatabaseSettings(), lifecycle=lifecycle)
 
-        yield {"document_metrics": metrics, "get_ingestion_store": get_ingestion_store}
+        with open_backlog_observer(metrics.meter, BacklogSettings()):
+            yield {
+                "document_metrics": metrics,
+                "get_ingestion_store": get_ingestion_store,
+            }
 
 
 app = FastAPI(title="Local Forge", lifespan=lifespan)
