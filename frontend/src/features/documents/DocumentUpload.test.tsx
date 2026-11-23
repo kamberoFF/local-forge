@@ -52,6 +52,126 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+function enableDialog(view: ReturnType<typeof renderDocuments>) {
+  const dialog = view.container.querySelector('dialog');
+  if (dialog && typeof dialog.showModal !== 'function') {
+    Object.defineProperties(dialog, {
+      showModal: { value: () => { dialog.open = true; } },
+      close: { value: () => { dialog.open = false; } },
+    });
+  }
+}
+
+test('removes an accepted upload and follows original cleanup through completion', async () => {
+  window.history.replaceState(null, '', `/?document=${id}`);
+  const completed = { ...document, status: 'completed', page_count: 1 };
+  const deletionPath = `${statusPath}/deletion`;
+  let statusChecks = 0;
+  const fetchDocument = stubDocuments((path, init) => {
+    if (init.method === 'DELETE') {
+      return new Response(null, { status: 202, headers: { Location: deletionPath } });
+    }
+    if (path === deletionPath) {
+      return ++statusChecks === 1
+        ? Response.json({ status: 'pending' })
+        : new Response(null, { status: 204 });
+    }
+    if (path === statusPath) return Response.json(completed);
+    return Response.json({ items: [completed], next_cursor: null });
+  });
+
+  const view = renderDocuments();
+  enableDialog(view);
+  await view.findByRole('link', { name: 'sample.pdf' });
+  fireEvent.click(await view.findByRole('button', { name: 'Delete document' }));
+  const confirmation = await view.findByRole('dialog', { name: 'Delete document?' });
+  fireEvent.click(within(confirmation).getByRole('button', { name: 'Delete permanently' }));
+
+  expect(await view.findByText('Original PDF cleanup is pending.')).toBeInTheDocument();
+  expect(view.queryByRole('link', { name: 'sample.pdf' })).toBeNull();
+  expect(view.queryByRole('link', { name: 'Open extraction JSON' })).toBeNull();
+  expect(fetchDocument).toHaveBeenCalledWith(statusPath, expect.objectContaining({ method: 'DELETE' }));
+  expect(await view.findByText('Document deleted and original PDF removed.', {}, { timeout: 3000 }))
+    .toBeInTheDocument();
+});
+
+test('confirms the filename as text and keeps the upload available after a failed delete', async () => {
+  window.history.replaceState(null, '', `/?document=${id}`);
+  const filename = '<img src=x onerror=alert(1)>.pdf';
+  const completed = { ...document, filename, status: 'completed', page_count: 1 };
+  let deleteCount = 0;
+  stubDocuments((path, init) => {
+    if (init.method === 'DELETE') {
+      expect(path).toBe(statusPath);
+      return new Response(null, { status: ++deleteCount === 1 ? 503 : 204 });
+    }
+    return Response.json(path === statusPath
+      ? completed
+      : { items: [completed], next_cursor: null });
+  });
+
+  const view = renderDocuments();
+  enableDialog(view);
+  const trigger = await view.findByRole('button', { name: 'Delete document' });
+  fireEvent.click(trigger);
+  const confirmation = await view.findByRole('dialog', { name: 'Delete document?' });
+  expect(within(confirmation).getByText(filename)).toBeInTheDocument();
+  expect(confirmation.querySelector('img')).toBeNull();
+  fireEvent.click(within(confirmation).getByRole('button', { name: 'Cancel' }));
+  await waitFor(() => expect(view.queryByRole('dialog')).toBeNull());
+  expect(trigger).toHaveFocus();
+  expect(deleteCount).toBe(0);
+
+  fireEvent.click(trigger);
+  fireEvent.click(await view.findByRole('button', { name: 'Delete permanently' }));
+  expect(await view.findByRole('alert')).toHaveTextContent('Could not delete the document.');
+  expect(view.getByRole('link', { name: filename })).toBeInTheDocument();
+  fireEvent.click(view.getByRole('button', { name: 'Retry deletion' }));
+  fireEvent.click(await view.findByRole('button', { name: 'Delete permanently' }));
+  expect(await view.findByText('Document deleted and original PDF removed.')).toBeInTheDocument();
+  expect(deleteCount).toBe(2);
+});
+
+test('keeps a separate selection and filters a stale collection response after acceptance', async () => {
+  window.history.replaceState(null, '', `/?document=${id}`);
+  const completed = { ...document, status: 'completed', page_count: 1 };
+  const otherId = '0f9c4494-6974-4702-8890-eec63296a5dd';
+  const other = { ...completed, document_id: otherId, filename: 'other.pdf', page_count: 2 };
+  const deletion = Promise.withResolvers<Response>();
+  const delayedPage = Promise.withResolvers<Response>();
+  const fetchDocument = stubDocuments((path, init) => {
+    if (init.method === 'DELETE') return deletion.promise;
+    if (path === statusPath) return Response.json(completed);
+    if (path.endsWith(otherId)) return Response.json(other);
+    if (path.includes('?cursor=')) return delayedPage.promise;
+    return Response.json({ items: [completed, other], next_cursor: 'second' });
+  });
+
+  const view = renderDocuments();
+  enableDialog(view);
+  fireEvent.click(await view.findByRole('button', { name: 'Load more documents' }));
+  fireEvent.click(await view.findByRole('button', { name: 'Delete document' }));
+  const submit = await view.findByRole('button', { name: 'Delete permanently' });
+  fireEvent.click(submit);
+  fireEvent.click(submit);
+  fireEvent.click(view.getByRole('link', { name: 'other.pdf' }));
+  expect(await view.findByText('2 pages extracted')).toBeInTheDocument();
+
+  deletion.resolve(new Response(null, {
+    status: 202, headers: { Location: `${statusPath}/deletion` },
+  }));
+  await waitFor(() => expect(view.queryByRole('link', { name: 'sample.pdf' })).toBeNull());
+  delayedPage.resolve(Response.json({ items: [completed], next_cursor: null }));
+  await waitFor(() => expect(view.queryByRole('button', { name: 'Load more documents' })).toBeNull());
+
+  expect(view.queryByRole('link', { name: 'sample.pdf' })).toBeNull();
+  expect(view.queryByText('Original PDF cleanup is pending.')).toBeNull();
+  expect(view.getByText('2 pages extracted')).toBeInTheDocument();
+  expect(window.location.search).toBe(`?document=${otherId}`);
+  expect(fetchDocument.mock.calls.filter(([, request]) => request.method === 'DELETE'))
+    .toEqual([[statusPath, expect.anything()]]);
+});
+
 test('uploads a PDF, follows its persisted status, and preserves the link', async () => {
   let uploaded = false;
   let statusChecks = 0;
