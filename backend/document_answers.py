@@ -125,15 +125,35 @@ def _citation(chunk: RetrievedChunk) -> dict[str, str | int | None]:
 
 
 class _AnswerResponse(StreamingResponse):
-    def __init__(self, answer: _Answer) -> None:
+    def __init__(self, question: str) -> None:
         super().__init__(iter(()), media_type=_MEDIA_TYPE, headers=_NO_STORE)
-        self.answer = answer
+        self.question = question
 
     async def _respond(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            chunks = await get_document_retrieval().search(self.question)
+        except RetrievalError, ValidationError:
+            response = JSONResponse(
+                {"detail": "Document retrieval is unavailable."}, status_code=503
+            )
+            await response(scope, receive, send)
+            return
+
+        if not chunks:
+            response = Response(
+                _INSUFFICIENT_EVIDENCE, media_type=_MEDIA_TYPE, headers=_NO_STORE
+            )
+            await response(scope, receive, send)
+            return
+
+        answer = _Answer(
+            self.question,
+            {f"S{index}": chunk for index, chunk in enumerate(chunks, 1)},
+        )
         async with AsyncExitStack() as resources:
             try:
                 reply = await resources.enter_async_context(
-                    open_cited_reply(_SYSTEM_PROMPT, self.answer.prompt())
+                    open_cited_reply(_SYSTEM_PROMPT, answer.prompt())
                 )
             except OllamaError:
                 response = JSONResponse(
@@ -142,7 +162,7 @@ class _AnswerResponse(StreamingResponse):
                 await response(scope, receive, send)
                 return
 
-            async with aclosing(self.answer.events(reply)) as events:
+            async with aclosing(answer.events(reply)) as events:
                 self.body_iterator = events
                 await super().stream_response(send)
 
@@ -218,20 +238,4 @@ async def _read_question(request: Request) -> str:
     },
 )
 async def ask_documents(request: Request) -> Response:
-    question = await _read_question(request)
-    try:
-        chunks = await get_document_retrieval().search(question)
-    except RetrievalError, ValidationError:
-        raise HTTPException(
-            status_code=503, detail="Document retrieval is unavailable."
-        ) from None
-
-    if not chunks:
-        return Response(
-            _INSUFFICIENT_EVIDENCE,
-            media_type=_MEDIA_TYPE,
-            headers=_NO_STORE,
-        )
-    return _AnswerResponse(
-        _Answer(question, {f"S{index}": chunk for index, chunk in enumerate(chunks, 1)})
-    )
+    return _AnswerResponse(await _read_question(request))

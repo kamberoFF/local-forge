@@ -76,7 +76,7 @@ def test_preview_renders_the_requested_original_page(preview_url):
             assert raster.pixel(raster.width // 2, raster.height // 2) == expected
 
 
-@pytest.mark.parametrize("page", ["0", "-1", "one", "1.5"])
+@pytest.mark.parametrize("page", ["0", "-1", "one", "1.5", "1.0", "+1", "%201"])
 def test_preview_rejects_invalid_page_parameters(preview_url, page):
     with TestClient(app) as client:
         assert client.get(f"{preview_url}/{page}/preview").status_code == 422

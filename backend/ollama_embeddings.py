@@ -6,16 +6,12 @@ from enum import StrEnum
 from types import TracebackType
 from typing import Annotated, Self
 
+import anyio
 import httpx
-from pydantic import (
-    AnyHttpUrl,
-    BaseModel,
-    ConfigDict,
-    Field,
-    ValidationError,
-    field_validator,
-)
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from ollama_config import DEFAULT_OLLAMA_ORIGIN, LoopbackOllamaOrigin
 
 EMBEDDING_MODEL = "embeddinggemma:300m"
 EMBEDDING_DIMENSIONS = 768
@@ -28,25 +24,11 @@ class OllamaEmbeddingSettings(BaseSettings):
         env_prefix="OLLAMA_EMBEDDING_", frozen=True, hide_input_in_errors=True
     )
 
-    base_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:11434")
+    base_url: LoopbackOllamaOrigin = DEFAULT_OLLAMA_ORIGIN
     expected_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] = (
         "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1"
     )
     request_timeout: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 60.0
-
-    @field_validator("base_url")
-    @classmethod
-    def local_ollama_url(cls, url: AnyHttpUrl) -> AnyHttpUrl:
-        if (
-            url.host not in {"127.0.0.1", "localhost", "[::1]"}
-            or url.username is not None
-            or url.password is not None
-            or url.path not in {None, "/"}
-            or url.query is not None
-            or url.fragment is not None
-        ):
-            raise ValueError("Embedding Ollama URL must be a loopback origin")
-        return url
 
 
 class EmbeddingErrorCode(StrEnum):
@@ -111,7 +93,8 @@ class OllamaEmbeddings:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        await self._client.__aexit__(exc_type, exc_value, traceback)
+        with anyio.CancelScope(shield=True):
+            await self._client.__aexit__(exc_type, exc_value, traceback)
 
     async def verify_model(self) -> None:
         """Check the installed model pin again before publishing a nonempty result."""
@@ -167,7 +150,14 @@ class OllamaEmbeddings:
     ) -> ResponseModel:
         try:
             async with asyncio.timeout(self._settings.request_timeout):
-                response = await self._client.request(method, path, json=payload)
+                request = self._client.build_request(method, path, json=payload)
+                response = await self._client.send(request, stream=True)
+                try:
+                    await response.aread()
+                finally:
+                    # A downstream disconnect can cancel every checkpoint during cleanup.
+                    with anyio.CancelScope(shield=True):
+                        await response.aclose()
         except TimeoutError, httpx.TimeoutException:
             raise EmbeddingError(EmbeddingErrorCode.TIMEOUT) from None
         except httpx.DecodingError:
