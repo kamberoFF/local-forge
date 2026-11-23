@@ -12,6 +12,7 @@ from sqlalchemy.orm import sessionmaker
 
 from document_cursor import DocumentCursor
 from document_index_schema import IndexJob, IndexStatus
+from document_lifecycle import DocumentLifecycle, DocumentTransition, LifecycleEvent
 from document_models import (
     DeadLetter,
     DocumentPage,
@@ -57,20 +58,42 @@ _COLLECTION_QUERY = _CONFIRMED_DOCUMENTS.order_by(*COLLECTION_ORDER)
 
 def _schedule_failure(
     document: StoredDocument, error: PdfErrorCode | ProcessingError, now: datetime
-) -> None:
+) -> DocumentTransition:
+    dispatch_id = document.dispatch_id
     document.lease_expires_at = None
     document.dispatch_id = uuid4()
     if isinstance(error, ProcessingError) and document.attempts < _MAX_ATTEMPTS:
         document.status = ProcessingStatus.PENDING
         document.dispatch_at = now + timedelta(seconds=2**document.attempts)
-        return
+        return DocumentTransition(
+            LifecycleEvent.EXTRACTION_RETRY_SCHEDULED,
+            now,
+            document.document_id,
+            dispatch_id,
+            attempt=document.attempts,
+            next_dispatch_id=document.dispatch_id,
+            error_code=error,
+        )
     document.status = ProcessingStatus.FAILED
     document.error_code = error
     document.dispatch_at = now
+    return DocumentTransition(
+        LifecycleEvent.EXTRACTION_FINISHED,
+        now,
+        document.document_id,
+        dispatch_id,
+        attempt=document.attempts,
+        next_dispatch_id=document.dispatch_id,
+        error_code=error,
+        outcome=ProcessingStatus.FAILED,
+        extraction_requested_at=document.extraction_requested_at,
+    )
 
 
 class DocumentStore:
-    def __init__(self, settings: DatabaseSettings) -> None:
+    def __init__(
+        self, settings: DatabaseSettings, *, lifecycle: DocumentLifecycle | None = None
+    ) -> None:
         engine = create_engine(
             settings.database_url,
             pool_pre_ping=True,
@@ -80,12 +103,18 @@ class DocumentStore:
             },
         )
         self._sessions = sessionmaker(engine)
+        self._lifecycle = lifecycle
+
+    def _report(self, transition: DocumentTransition) -> None:
+        if self._lifecycle is not None:
+            self._lifecycle.report(transition)
 
     def reserve_upload(
         self, document_id: UUID, filename: str | None, byte_size: int
     ) -> None:
         with self._sessions.begin() as session:
             now = session.execute(select(func.clock_timestamp())).scalar_one()
+            dispatch_id = uuid4()
             session.add(
                 StoredDocument(
                     document_id=document_id,
@@ -93,11 +122,16 @@ class DocumentStore:
                     byte_size=byte_size,
                     status=ProcessingStatus.PENDING,
                     attempts=0,
-                    dispatch_id=uuid4(),
+                    dispatch_id=dispatch_id,
                     uploaded_at=now,
+                    extraction_requested_at=now,
                     upload_check_at=now + _UPLOAD_GRACE_PERIOD,
                 )
             )
+            transition = DocumentTransition(
+                LifecycleEvent.UPLOAD_RESERVED, now, document_id, dispatch_id
+            )
+        self._report(transition)
 
     def confirm_upload(self, document_id: UUID) -> DocumentSummary:
         with self._sessions.begin() as session:
@@ -106,10 +140,17 @@ class DocumentStore:
                 .where(StoredDocument.document_id == document_id)
                 .with_for_update()
             ).scalar_one()
-            if document.upload_check_at is not None:
-                document.upload_check_at = None
-                document.dispatch_at = session.scalar(select(func.clock_timestamp()))
-            return DocumentSummary.model_validate(document)
+            if document.upload_check_at is None:
+                return DocumentSummary.model_validate(document)
+            now = session.execute(select(func.clock_timestamp())).scalar_one()
+            document.upload_check_at = None
+            document.dispatch_at = now
+            summary = DocumentSummary.model_validate(document)
+            transition = DocumentTransition(
+                LifecycleEvent.UPLOAD_CONFIRMED, now, document_id, document.dispatch_id
+            )
+        self._report(transition)
+        return summary
 
     def reserve_upload_check(self) -> tuple[UUID, int] | None:
         with self._sessions.begin() as session:
@@ -214,12 +255,23 @@ class DocumentStore:
                 or document.dispatch_at is not None
             ):
                 raise ReplayConflict
+            now = session.execute(select(func.clock_timestamp())).scalar_one()
             document.status = ProcessingStatus.PENDING
             document.error_code = None
             document.attempts = 0
             document.dispatch_id = uuid4()
-            document.dispatch_at = session.scalar(select(func.clock_timestamp()))
-            return DocumentSummary.model_validate(document)
+            document.dispatch_at = now
+            document.extraction_requested_at = now
+            summary = DocumentSummary.model_validate(document)
+            transition = DocumentTransition(
+                LifecycleEvent.EXTRACTION_REPLAY_ACCEPTED,
+                now,
+                document_id,
+                failure_token,
+                next_dispatch_id=document.dispatch_id,
+            )
+        self._report(transition)
+        return summary
 
     def get_extraction(
         self, document_id: UUID
@@ -269,8 +321,23 @@ class DocumentStore:
             document = session.get(
                 StoredDocument, message.document_id, with_for_update=True
             )
-            if document and document.dispatch_id == message.dispatch_id:
-                document.dispatch_at = None
+            if (
+                document is None
+                or document.status != ProcessingStatus.FAILED
+                or document.dispatch_id != message.dispatch_id
+                or document.dispatch_at is None
+            ):
+                return
+            now = session.execute(select(func.clock_timestamp())).scalar_one()
+            document.dispatch_at = None
+            transition = DocumentTransition(
+                LifecycleEvent.FAILURE_NOTIFICATION_CONFIRMED,
+                now,
+                document.document_id,
+                document.dispatch_id,
+                attempt=document.attempts,
+            )
+        self._report(transition)
 
     def claim(self, message: JobMessage, lease: timedelta) -> ClaimedDocument | None:
         with self._sessions.begin() as session:
@@ -291,7 +358,16 @@ class DocumentStore:
             document.attempts += 1
             document.dispatch_at = None
             document.lease_expires_at = now + lease
-            return ClaimedDocument(document.filename, document.byte_size)
+            claimed = ClaimedDocument(document.filename, document.byte_size)
+            transition = DocumentTransition(
+                LifecycleEvent.EXTRACTION_CLAIMED,
+                now,
+                document.document_id,
+                document.dispatch_id,
+                attempt=document.attempts,
+            )
+        self._report(transition)
+        return claimed
 
     def finish(
         self,
@@ -327,8 +403,18 @@ class DocumentStore:
                         dispatch_at=now,
                     )
                 )
+                transition = DocumentTransition(
+                    LifecycleEvent.EXTRACTION_FINISHED,
+                    now,
+                    document.document_id,
+                    document.dispatch_id,
+                    attempt=document.attempts,
+                    outcome=ProcessingStatus.COMPLETED,
+                    extraction_requested_at=document.extraction_requested_at,
+                )
             else:
-                _schedule_failure(document, outcome, now)
+                transition = _schedule_failure(document, outcome, now)
+        self._report(transition)
 
     def recover_expired(self) -> None:
         with self._sessions.begin() as session:
@@ -342,4 +428,5 @@ class DocumentStore:
             )
             if document is None:
                 return
-            _schedule_failure(document, ProcessingError.INTERRUPTED, now)
+            transition = _schedule_failure(document, ProcessingError.INTERRUPTED, now)
+        self._report(transition)

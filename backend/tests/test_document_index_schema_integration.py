@@ -1,3 +1,4 @@
+import json
 import os
 from datetime import timedelta
 from pathlib import Path
@@ -60,6 +61,60 @@ def _extraction(document_id, page_text):
         metadata=PdfMetadata(title="Saved extraction"),
         pages=(ExtractedPage(page_number=1, text=page_text),),
     )
+
+
+def test_extraction_request_migration_keeps_existing_status_and_sets_start_on_replay(
+    index_database,
+):
+    engine, config = index_database
+    command.upgrade(config, "0004_document_index")
+    document_id, token = uuid4(), uuid4()
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO documents (document_id, filename, byte_size, status, "
+                "attempts, dispatch_id, uploaded_at, error_code) "
+                "VALUES (:id, 'existing.pdf', 32, 'failed', 1, :token, "
+                "clock_timestamp(), 'invalid')"
+            ),
+            {"id": document_id, "token": token},
+        )
+
+    command.upgrade(config, "head")
+    with (
+        TestClient(app) as client,
+        engine.connect() as connection,
+    ):
+        timestamps = text(
+            "SELECT uploaded_at, extraction_requested_at FROM documents "
+            "WHERE document_id = :id"
+        )
+        uploaded_at, requested_at = connection.execute(
+            timestamps, {"id": document_id}
+        ).one()
+        assert requested_at is None
+
+        path = f"/api/documents/{document_id}"
+        status = client.get(path)
+        assert status.status_code == 200
+        assert status.json() == {
+            "document_id": str(document_id),
+            "filename": "existing.pdf",
+            "byte_size": 32,
+            "status": "failed",
+            "attempts": 1,
+            "page_count": None,
+            "error_code": "invalid",
+            "failure_token": str(token),
+            "failure_notification_confirmed": True,
+        }
+        replay = client.post(f"{path}/replay", json={"failure_token": str(token)})
+        assert replay.status_code == 202
+        assert replay.json()["document_id"] == str(document_id)
+        saved_uploaded_at, requested_at = connection.execute(
+            timestamps, {"id": document_id}
+        ).one()
+        assert saved_uploaded_at == uploaded_at < requested_at
 
 
 def test_upgrade_schedules_only_completed_documents_and_preserves_extractions(
@@ -277,7 +332,9 @@ def test_alembic_check_detects_vector_dimension_drift(index_database, vector_typ
         command.check(config)
 
 
-def test_extraction_completion_and_indexing_schedule_commit_together(index_database):
+def test_extraction_completion_and_indexing_schedule_commit_together(
+    index_database, capsys
+):
     engine, config = index_database
     command.upgrade(config, "head")
     document_id = uuid4()
@@ -303,8 +360,10 @@ def test_extraction_completion_and_indexing_schedule_commit_together(index_datab
                 "FOR EACH ROW EXECUTE FUNCTION reject_index_schedule()"
             )
         )
+    capsys.readouterr()
     with pytest.raises(DBAPIError, match="Index schedule blocked"):
         store.finish(delivery, extraction)
+    assert capsys.readouterr().err == ""
 
     with TestClient(app) as client:
         base_path = f"/api/documents/{document_id}"
@@ -332,6 +391,13 @@ def test_extraction_completion_and_indexing_schedule_commit_together(index_datab
 
         store.finish(delivery, _extraction(document_id, "Stale delivery"))
         assert client.get(f"{base_path}/extraction").json() == saved.json()
+
+    (completion,) = tuple(map(json.loads, capsys.readouterr().err.splitlines()))
+    assert completion["event"] == "extraction_finished"
+    assert completion["document_id"] == str(document_id)
+    assert completion["dispatch_id"] == str(delivery.dispatch_id)
+    assert completion["attempt"] == 1
+    assert completion["outcome"] == "completed"
 
     with engine.connect() as connection:
         job = connection.execute(

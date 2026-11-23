@@ -24,6 +24,7 @@ from pydantic import BeforeValidator, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from document_cursor import DocumentCursor
+from document_lifecycle import DocumentLifecycle, LifecycleService
 from document_models import (
     DocumentPage,
     DocumentSummary,
@@ -43,11 +44,12 @@ from documents import PDF_MULTIPART_OVERHEAD_BYTES, read_pdf_upload
 from pdf_runner import PdfRunnerError, PdfRunnerUnavailable
 
 _logger = logging.getLogger(__name__)
+_lifecycle = DocumentLifecycle(LifecycleService.API)
 
 
 @cache
 def get_document_store() -> DocumentStore:
-    return DocumentStore(DatabaseSettings())
+    return DocumentStore(DatabaseSettings(), lifecycle=_lifecycle)
 
 
 @cache
@@ -107,16 +109,17 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
             raise HTTPException(status_code=422, detail="The filename is invalid.")
 
         document_id = uuid4()
+        reserved = False
         try:
             store = get_document_store()
             storage = get_document_storage()
             store.reserve_upload(document_id, file.filename, len(data))
+            reserved = True
             storage.save(document_id, data)
             summary = store.confirm_upload(document_id)
-        except SQLAlchemyError as exc:
-            _logger.warning("Upload %s could not be committed.", document_id)
-            raise _service_unavailable(exc) from exc
-        except (ValidationError, DocumentStorageError) as exc:
+        except (SQLAlchemyError, ValidationError, DocumentStorageError) as exc:
+            if reserved:
+                _lifecycle.upload_unavailable(document_id)
             raise _service_unavailable(exc) from exc
 
         response.headers["Location"] = f"/api/documents/{document_id}"

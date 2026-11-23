@@ -40,6 +40,9 @@ class StoredDocument(Base):
     dispatch_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     upload_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     uploaded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    extraction_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     page_count: Mapped[int | None]
     error_code: Mapped[str | None] = mapped_column(Text)
