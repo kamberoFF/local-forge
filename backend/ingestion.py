@@ -20,7 +20,7 @@ from fastapi.exception_handlers import (
 )
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
-from pydantic import ValidationError
+from pydantic import BeforeValidator, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from document_cursor import DocumentCursor
@@ -29,14 +29,17 @@ from document_models import (
     DocumentSummary,
     ExtractedDocument,
     FailedDocumentStatus,
-    ProcessingStatus,
     ReplayRequest,
+)
+from document_preview import (
+    PreviewExtractionUnavailable,
+    PreviewNotFound,
+    render_document_page,
 )
 from document_settings import DatabaseSettings, DocumentSettings, IngestionSettings
 from document_storage import DocumentStorage, DocumentStorageError
 from document_store import DocumentStore, ReplayConflict
 from documents import PDF_MULTIPART_OVERHEAD_BYTES, read_pdf_upload
-from pdf_preview import run_pdf_preview
 from pdf_runner import PdfRunnerError, PdfRunnerUnavailable
 
 _logger = logging.getLogger(__name__)
@@ -72,6 +75,12 @@ class _UncachedCollectionRoute(APIRoute):
             return response
 
         return no_store
+
+
+def _validate_page_number(value: str) -> str:
+    if not value.isascii() or not value.isdecimal():
+        raise ValueError("Expected a positive integer page number.")
+    return value
 
 
 def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
@@ -188,32 +197,24 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
         response_class=Response,
     )
     def page_preview(
-        document_id: UUID, page_number: Annotated[int, Path(ge=1)]
+        document_id: UUID,
+        page_number: Annotated[int, BeforeValidator(_validate_page_number), Path(ge=1)],
     ) -> Response:
         try:
-            document = get_document_store().get_confirmed(document_id)
-            if document is None:
-                raise HTTPException(status_code=404, detail="Document not found.")
-            if (
-                document.status != ProcessingStatus.COMPLETED
-                or document.page_count is None
-            ):
-                raise HTTPException(
-                    status_code=409, detail="Extraction is unavailable."
-                )
-            if page_number > document.page_count:
-                raise HTTPException(status_code=404, detail="Page not found.")
-            if not 0 < document.byte_size <= max_upload_bytes:
-                raise DocumentStorageError(
-                    "Stored PDF size is outside the upload limit."
-                )
-            original = get_document_storage().load(document_id, document.byte_size)
-            png = run_pdf_preview(
-                original,
-                page_number=page_number,
+            png = render_document_page(
+                document_id,
+                page_number,
+                store=get_document_store(),
+                get_storage=get_document_storage,
                 max_upload_bytes=max_upload_bytes,
                 timeout_seconds=settings.extraction_timeout_seconds,
             )
+        except PreviewNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PreviewExtractionUnavailable as exc:
+            raise HTTPException(
+                status_code=409, detail="Extraction is unavailable."
+            ) from exc
         except (
             ValidationError,
             SQLAlchemyError,

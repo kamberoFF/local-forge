@@ -12,11 +12,11 @@ from pydantic import (
     StrictBool,
     TypeAdapter,
     ValidationError,
-    field_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from ndjson import NdjsonLimitError, bounded_records
+from ollama_config import DEFAULT_OLLAMA_ORIGIN, LoopbackOllamaOrigin
 
 _DEFAULT_CHAT_MODEL = "qwen3:4b"
 # Its Ollama template otherwise opens a thinking block even with think disabled.
@@ -26,7 +26,7 @@ _QWEN3_JSON_PREFIX = '{"type":'
 class OllamaSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="OLLAMA_")
 
-    base_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:11434")
+    base_url: AnyHttpUrl = DEFAULT_OLLAMA_ORIGIN
     model: Annotated[str, Field(min_length=1)] = _DEFAULT_CHAT_MODEL
     read_timeout: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 120.0
 
@@ -37,23 +37,8 @@ class OllamaError(Exception):
 
 class _CitedOllamaSettings(OllamaSettings):
     model_config = SettingsConfigDict(hide_input_in_errors=True)
+    base_url: LoopbackOllamaOrigin = DEFAULT_OLLAMA_ORIGIN
     generation_timeout: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 120.0
-
-    @field_validator("base_url")
-    @classmethod
-    def local_origin(cls, url: AnyHttpUrl) -> AnyHttpUrl:
-        if (
-            url.host not in {"localhost", "127.0.0.1", "[::1]"}
-            or url.username is not None
-            or url.password is not None
-            or url.path not in {None, "/"}
-            or url.query is not None
-            or url.fragment is not None
-        ):
-            raise ValueError(
-                "Cited answer generation requires a loopback Ollama origin."
-            )
-        return url
 
 
 class _Message(BaseModel):
@@ -89,7 +74,7 @@ class OllamaChat:
         response = await self._open_chat(
             {"messages": [{"role": "user", "content": prompt}], "think": False}
         )
-        return self._read_reply(response.aiter_lines())
+        return self._read_reply(response.aiter_lines(), adapter=_chunk_adapter)
 
     async def _open_chat(self, options: dict[str, object]) -> httpx.Response:
         try:
@@ -119,10 +104,11 @@ class OllamaChat:
         self,
         records: AsyncIterator[bytes | str],
         *,
+        adapter: TypeAdapter[_ErrorChunk | _Chunk]
+        | TypeAdapter[_ErrorChunk | _CitedChunk],
         deadline: float | None = None,
         prefix: str = "",
     ) -> AsyncIterator[str]:
-        adapter = _chunk_adapter if deadline is None else _cited_chunk_adapter
         if prefix:
             yield prefix
         try:
@@ -219,7 +205,9 @@ async def open_cited_reply(
         records = bounded_records(
             response.aiter_bytes(), record_limit=16 * 1024, stream_limit=512 * 1024
         )
-        yield chat._read_reply(records, deadline=deadline, prefix=prefix)
+        yield chat._read_reply(
+            records, adapter=_cited_chunk_adapter, deadline=deadline, prefix=prefix
+        )
     except ValidationError, TimeoutError:
         raise OllamaError("Ollama could not start generating the answer.") from None
     finally:
