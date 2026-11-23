@@ -43,6 +43,8 @@ Wait for both PDFs to have `indexed` jobs with two chunks each. The recorded arc
 
 Chrome 157.0.8103.80 passed the cancellation, pending, completion, navigation, and question checks. Both citation previews matched their source page pixels. The deleted ID had counts `(0, 0, 0, 0)` and no MinIO key. The guide had counts `(1, 1, 2, 0)` and retained its original.
 
+A follow-up Chrome check delayed the DELETE while the operator selected a second document. After acceptance, Back reopened the deleted document and resumed pending cleanup. The second selection stayed intact until Back, and cleanup completed after the worker restarted.
+
 ## Exercise failures and competing work
 
 Use the functional stack and fresh uploads. Save each upload UUID. Finish each case and restore stopped services before proceeding to the next.
@@ -103,9 +105,9 @@ uv run --locked ruff check .
 uv run --locked ruff format --check .
 ```
 
-The backend run passed 217 tests, including the live embedding smoke tests. Nine optional legacy indexing end-to-end tests were skipped. Alembic reported no new upgrade operations. Ruff lint and formatting checks passed.
+The final backend run passed 219 tests, including the live embedding smoke tests. Nine optional legacy indexing end-to-end tests were skipped. Alembic reported no new upgrade operations. The migration rejected downgrade while cleanup was pending and allowed it with an empty queue. Ruff lint and formatting checks passed.
 
-From `frontend/`, run the following. All 24 tests passed, and lint, type checking, and the production build passed.
+From `frontend/`, run the following. All 25 tests passed, and lint, type checking, and the production build passed.
 
 ```powershell
 bun install --frozen-lockfile

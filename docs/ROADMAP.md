@@ -19,7 +19,7 @@
 - Deleted an indexed PDF through Documents. Its original, extraction, and chunks disappeared, and a new question returned insufficient evidence for its fact. A second PDF remained searchable and its citation opened the correct page.
 - Verified repeat requests, stale deliveries, concurrent processing, and worker interruptions on both sides of MinIO removal. Cleanup completed during the RabbitMQ outage and retried after MinIO recovered.
 - Measured 22 serial deletions from the 10,000-chunk fixture. Median HTTP latency was 20.286 ms and median time from acceptance to observed cleanup was 960.562 ms. All trials completed.
-- Passed 217 backend tests with nine optional cases skipped, Alembic and Ruff checks, and 24 frontend tests with lint, type checking, and the production build.
+- Passed 219 backend tests with nine optional cases skipped, Alembic and Ruff checks, and 25 frontend tests with lint, type checking, and the production build.
 
 See the [verification steps and per-document measurements](document-deletion-verification.md).
 
