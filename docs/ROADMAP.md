@@ -9,10 +9,19 @@
 - Document collection and recovery. The Documents page lists saved uploads and lets an operator inspect and replay a failure. A read-only audit reports stored originals with no matching document row.
 - Page-aware chunking and indexing. The indexing worker saves deterministic page chunks, local embeddings, and source coordinates. Operators can check status and retry failed jobs from the CLI.
 - Retrieval and cited answers. Hybrid retrieval ranks indexed chunks, Ollama streams grounded answers, and citations open the original PDF page.
+- Operational visibility. Committed extraction transitions produce JSON lifecycle records. Optional OpenTelemetry and Prometheus metrics show ingestion latency, retries, and backlog freshness.
 
-## Upcoming milestones
+## Operational visibility
 
-1. Operational visibility. Instrument ingestion latency, retries, and backlog across API and worker. Accept when a failed document can be traced from upload to terminal outcome through its document ID.
+### Acceptance and verification
+
+- Traced an invalid PDF by its returned document ID from API reservation and confirmation through the worker's claim, terminal failure, and confirmed RabbitMQ notification. The attempt count, error code, and notification dispatch matched the status response.
+- Verified upload recovery, expired leases, automatic retries, replay, and duplicate or stale deliveries. The migration preserved existing extractions and left historical request timestamps unknown. Lifecycle records and metric series omitted the exercised document contents and credentials.
+- Stopped RabbitMQ, PostgreSQL, and Prometheus in separate checks. RabbitMQ recovery drained three pending extractions. PostgreSQL recovery restored fresh counts. Extraction completed while Prometheus was unavailable, and cumulative metrics resumed after recovery.
+- Timed 30 synthetic uploads before instrumentation and 30 with telemetry enabled. All 60 completed without failed requests. The enabled histogram counted 30 completed extractions. On 10,000 rows, the backlog query took a median of 1.723 ms and its four counts matched Prometheus.
+- Passed 201 backend tests with 11 optional cases skipped. All eight schema integration tests passed after adding the PostgreSQL metric regression. Alembic and Ruff checks passed.
+
+See the [operator verification and baseline](operational-visibility-verification.md) for the failure trace, reproduction steps, and measurements.
 
 ## Retrieval and cited answers
 
