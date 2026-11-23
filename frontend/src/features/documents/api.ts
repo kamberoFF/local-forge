@@ -140,7 +140,7 @@ async function request(path: string, init: RequestInit, signal: AbortSignal): Pr
   return response.json().catch(() => undefined);
 }
 
-type DeletionStatus = 'pending' | 'completed';
+export type DeletionStatus = 'pending' | 'completed';
 
 function deletionPath(id: string): string {
   return `${documentsPath}/${encodeURIComponent(id.toLowerCase())}/deletion`;

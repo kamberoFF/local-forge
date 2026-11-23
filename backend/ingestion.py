@@ -3,7 +3,7 @@ from binascii import Error as Base64Error
 from contextvars import ContextVar
 from functools import cache
 from time import monotonic
-from typing import Annotated, Literal
+from typing import Annotated
 from uuid import UUID, uuid4
 
 from fastapi import (
@@ -29,6 +29,7 @@ from document_cursor import DocumentCursor
 from document_lifecycle import DocumentLifecycle, DocumentTransition, LifecycleService
 from document_metrics import DocumentMetrics, UploadOutcome
 from document_models import (
+    DocumentDeletionPending,
     DocumentPage,
     DocumentSummary,
     ExtractedDocument,
@@ -235,7 +236,7 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
 
     def document_deletion_status(
         document_id: UUID,
-    ) -> dict[str, Literal["pending"]] | Response:
+    ) -> DocumentDeletionPending | Response:
         try:
             pending = get_document_store().deletion_pending(document_id)
         except DeletionConflict as exc:
@@ -245,14 +246,14 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
         except (ValidationError, SQLAlchemyError) as exc:
             raise _service_unavailable(exc) from exc
         if pending:
-            return {"status": "pending"}
+            return DocumentDeletionPending(status="pending")
         return Response(status_code=204)
 
     router.add_api_route(
         "/{document_id}/deletion",
         document_deletion_status,
         methods=["GET"],
-        response_model=dict[str, Literal["pending"]],
+        response_model=DocumentDeletionPending,
         responses={
             204: {"description": "Document absent and original cleanup complete"},
             409: {"description": "Document still exists"},

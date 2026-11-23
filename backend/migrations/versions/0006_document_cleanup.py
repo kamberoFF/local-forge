@@ -36,4 +36,16 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute("LOCK TABLE document_cleanup IN ACCESS EXCLUSIVE MODE")
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM document_cleanup) THEN
+                RAISE EXCEPTION 'Cannot downgrade while original cleanup is pending.';
+            END IF;
+        END;
+        $$
+        """
+    )
     op.drop_table("document_cleanup")

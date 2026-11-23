@@ -106,6 +106,12 @@ class DocumentPage(BaseModel):
     next_cursor: str | None
 
 
+class DocumentDeletionPending(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["pending"]
+
+
 class ReplayRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
