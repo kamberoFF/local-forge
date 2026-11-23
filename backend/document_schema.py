@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import JSON, CheckConstraint, DateTime, Index, Text
+from sqlalchemy import JSON, CheckConstraint, DateTime, Index, Text, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -56,3 +56,23 @@ COLLECTION_ORDER = (
 CONFIRMED_UPLOAD = StoredDocument.upload_check_at.is_(None)
 
 Index("ix_documents_collection", *COLLECTION_ORDER, postgresql_where=CONFIRMED_UPLOAD)
+
+
+class DocumentCleanup(Base):
+    __tablename__ = "document_cleanup"
+    __table_args__ = (
+        CheckConstraint("attempts >= 0", name="ck_document_cleanup_attempts"),
+        CheckConstraint(
+            "(lease_token IS NULL) = (lease_expires_at IS NULL)",
+            name="ck_document_cleanup_lease",
+        ),
+        Index("ix_document_cleanup_due", "next_attempt_at", "document_id"),
+    )
+
+    document_id: Mapped[UUID] = mapped_column(primary_key=True)
+    attempts: Mapped[int] = mapped_column(server_default="0")
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.clock_timestamp()
+    )
+    lease_token: Mapped[UUID | None]
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

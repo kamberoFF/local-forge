@@ -42,7 +42,7 @@ from document_preview import (
 )
 from document_settings import DatabaseSettings, DocumentSettings, IngestionSettings
 from document_storage import DocumentStorage, DocumentStorageError
-from document_store import DocumentStore, ReplayConflict
+from document_store import DeletionConflict, DocumentStore, ReplayConflict
 from documents import PDF_MULTIPART_OVERHEAD_BYTES, read_pdf_upload
 from pdf_runner import PdfRunnerError, PdfRunnerUnavailable
 
@@ -82,7 +82,7 @@ def _service_unavailable(exc: Exception) -> HTTPException:
     return HTTPException(status_code=503, detail="Document services are unavailable.")
 
 
-class _UncachedCollectionRoute(APIRoute):
+class _NoStoreRoute(APIRoute):
     def get_route_handler(self):
         handle = super().get_route_handler()
 
@@ -103,6 +103,18 @@ def _validate_page_number(value: str) -> str:
     if not value.isascii() or not value.isdecimal():
         raise ValueError("Expected a positive integer page number.")
     return value
+
+
+def _require_same_origin(request: Request) -> None:
+    origins = request.headers.getlist("origin")
+    if origins:
+        scheme = request.url.scheme
+        default_port = ":443" if scheme == "https" else ":80"
+        host = request.url.netloc.lower().removesuffix(default_port)
+        if origins != [f"{scheme}://{host}"]:
+            raise HTTPException(
+                status_code=403, detail="Document deletion requires the same origin."
+            )
 
 
 def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
@@ -178,7 +190,7 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
         "",
         list_documents,
         methods=["GET"],
-        route_class_override=_UncachedCollectionRoute,
+        route_class_override=_NoStoreRoute,
     )
 
     @router.get("/{document_id}")
@@ -193,6 +205,33 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
             raise HTTPException(status_code=404, detail="Document not found.")
         response.headers["Cache-Control"] = "no-store"
         return summary
+
+    @router.delete(
+        "/{document_id}",
+        status_code=202,
+        responses={
+            204: {"description": "Document absent and original cleanup complete"},
+            403: {"description": "Foreign browser origin"},
+            409: {"description": "Upload awaiting confirmation"},
+            503: {"description": "Document services unavailable"},
+        },
+    )
+    def delete_document(document_id: UUID, request: Request) -> Response:
+        _require_same_origin(request)
+        try:
+            pending = get_document_store().delete(document_id)
+        except DeletionConflict as exc:
+            raise HTTPException(
+                status_code=409, detail="Document upload is awaiting confirmation."
+            ) from exc
+        except (ValidationError, SQLAlchemyError) as exc:
+            raise _service_unavailable(exc) from exc
+        if pending:
+            return Response(
+                status_code=202,
+                headers={"Location": f"/api/documents/{document_id}/deletion"},
+            )
+        return Response(status_code=204)
 
     @router.post("/{document_id}/replay", status_code=202)
     def replay_document(
@@ -212,7 +251,6 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
         response.headers["Location"] = f"/api/documents/{document_id}"
         return summary
 
-    @router.get("/{document_id}/extraction")
     def document_extraction(document_id: UUID) -> ExtractedDocument:
         try:
             result = get_document_store().get_extraction(document_id)
@@ -226,6 +264,13 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
                 status_code=409, detail=f"Extraction is unavailable ({status})."
             )
         return extraction
+
+    router.add_api_route(
+        "/{document_id}/extraction",
+        document_extraction,
+        methods=["GET"],
+        route_class_override=_NoStoreRoute,
+    )
 
     @router.get(
         "/{document_id}/pages/{page_number}/preview",

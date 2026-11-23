@@ -24,7 +24,12 @@ from document_models import (
     ProcessingError,
     ProcessingStatus,
 )
-from document_schema import COLLECTION_ORDER, CONFIRMED_UPLOAD, StoredDocument
+from document_schema import (
+    COLLECTION_ORDER,
+    CONFIRMED_UPLOAD,
+    DocumentCleanup,
+    StoredDocument,
+)
 from document_settings import DatabaseSettings
 
 _MAX_ATTEMPTS = 3
@@ -40,6 +45,10 @@ class ClaimedDocument:
 
 
 class ReplayConflict(Exception):
+    pass
+
+
+class DeletionConflict(Exception):
     pass
 
 
@@ -233,6 +242,21 @@ class DocumentStore:
                 _CONFIRMED_DOCUMENTS.where(StoredDocument.document_id == document_id)
             ).one_or_none()
             return DocumentSummary.model_validate(row) if row is not None else None
+
+    def delete(self, document_id: UUID) -> bool:
+        """Remove the document and return whether original cleanup is pending."""
+        with self._sessions.begin() as session:
+            document = session.get(StoredDocument, document_id, with_for_update=True)
+            if document is None:
+                return session.get(DocumentCleanup, document_id) is not None
+            if document.upload_check_at is not None:
+                raise DeletionConflict
+            session.delete(document)
+            session.add(DocumentCleanup(document_id=document_id))
+
+        if self._lifecycle is not None:
+            self._lifecycle.deletion_accepted(document_id)
+        return True
 
     def existing_document_ids(self, ids: tuple[UUID, ...]) -> set[UUID]:
         with self._sessions() as session:
