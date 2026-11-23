@@ -1,0 +1,14 @@
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.3
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-otlp-receiver
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - prometheus_data:/prometheus
+
+volumes:
+  prometheus_data:

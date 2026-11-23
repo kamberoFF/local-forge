@@ -102,6 +102,26 @@ uv run --locked --env-file ../integration.env pytest tests/test_document_index_w
 Remove-Item Env:DOCUMENTS_RUN_INDEX_WORKER_INTEGRATION
 ```
 
+## Enable local document metrics
+
+From the repository root, start Prometheus on loopback.
+
+```powershell
+docker compose -f compose.yaml -f compose.metrics.yaml up -d prometheus
+```
+
+Set `LOCAL_FORGE_OTLP_METRICS_ENDPOINT=http://127.0.0.1:9090/api/v1/otlp/v1/metrics` in `.env`, then restart the API and extraction worker. If you set `PROMETHEUS_PORT`, use the same port in the endpoint. Metrics are off by default.
+
+Each process exports cumulative observations every five seconds by default. Set `LOCAL_FORGE_METRICS_EXPORT_INTERVAL_SECONDS` to change the interval. Each export has a two-second timeout and runs in the background. Prometheus can go offline while the API and worker continue processing documents.
+
+Open `http://127.0.0.1:9090/query` and query the series below. The `job` label identifies the API or worker, and `instance` identifies one process startup.
+
+| Series | Labels |
+| --- | --- |
+| `local_forge_upload_handler_duration_seconds_count` | `outcome` is `accepted`, `rejected`, or `unavailable`. |
+| `local_forge_extraction_duration_seconds_count` | `outcome` is `completed` or `failed`. |
+| `local_forge_extraction_retries_total` | `kind` is `automatic` or `replay`. |
+
 ## Run document indexing
 
 Start the PDF processing services, apply the migration, and start the extraction worker. From the repository root, start Ollama and pull the embedding model.

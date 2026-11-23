@@ -1,6 +1,7 @@
 import logging
 from binascii import Error as Base64Error
 from functools import cache
+from time import monotonic
 from typing import Annotated
 from uuid import UUID, uuid4
 
@@ -25,6 +26,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from document_cursor import DocumentCursor
 from document_lifecycle import DocumentLifecycle, LifecycleService
+from document_metrics import DocumentMetrics, UploadOutcome
 from document_models import (
     DocumentPage,
     DocumentSummary,
@@ -50,6 +52,10 @@ _lifecycle = DocumentLifecycle(LifecycleService.API)
 @cache
 def get_document_store() -> DocumentStore:
     return DocumentStore(DatabaseSettings(), lifecycle=_lifecycle)
+
+
+def _request_store(request: Request) -> DocumentStore:
+    return getattr(request.state, "get_ingestion_store", get_document_store)()
 
 
 @cache
@@ -96,36 +102,51 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
         form_limits={"max_files": 1, "max_fields": 0},
     )
     def upload_document(
-        file: Annotated[UploadFile, File()], response: Response
+        file: Annotated[UploadFile, File()], response: Response, request: Request
     ) -> DocumentSummary:
-        data = read_pdf_upload(file, max_upload_bytes)
-        if not data:
-            raise HTTPException(status_code=422, detail="The PDF is empty.")
-        if not data.startswith(b"%PDF-"):
-            raise HTTPException(
-                status_code=415, detail="The uploaded file must be a PDF."
-            )
-        if file.filename and "\0" in file.filename:
-            raise HTTPException(status_code=422, detail="The filename is invalid.")
-
-        document_id = uuid4()
+        started_at = monotonic()
+        metrics: DocumentMetrics | None = getattr(
+            request.state, "document_metrics", None
+        )
+        outcome: UploadOutcome = "unavailable"
         reserved = False
         try:
-            store = get_document_store()
+            data = read_pdf_upload(file, max_upload_bytes)
+            if not data:
+                raise HTTPException(status_code=422, detail="The PDF is empty.")
+            if not data.startswith(b"%PDF-"):
+                raise HTTPException(
+                    status_code=415, detail="The uploaded file must be a PDF."
+                )
+            if file.filename and "\0" in file.filename:
+                raise HTTPException(status_code=422, detail="The filename is invalid.")
+
+            document_id = uuid4()
+            store = _request_store(request)
             storage = get_document_storage()
             store.reserve_upload(document_id, file.filename, len(data))
             reserved = True
             storage.save(document_id, data)
             summary = store.confirm_upload(document_id)
+            response.headers["Location"] = f"/api/documents/{document_id}"
+            outcome = "accepted"
+            return summary
+        except HTTPException:
+            outcome = "rejected"
+            raise
         except (SQLAlchemyError, ValidationError, DocumentStorageError) as exc:
             if reserved:
                 _lifecycle.upload_unavailable(document_id)
             raise _service_unavailable(exc) from exc
-
-        response.headers["Location"] = f"/api/documents/{document_id}"
-        return summary
+        finally:
+            if metrics is not None:
+                try:
+                    metrics.record_upload(outcome, monotonic() - started_at)
+                except Exception:
+                    _logger.warning("Upload duration metric unavailable.")
 
     def list_documents(
+        request: Request,
         limit: Annotated[int, Query(ge=1, le=100)] = 25,
         cursor: Annotated[
             str | None, Query(min_length=1, max_length=256, pattern=r"^[A-Za-z0-9_-]+$")
@@ -138,7 +159,7 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
                 status_code=422, detail="Invalid document cursor."
             ) from exc
         try:
-            return get_document_store().list_documents(limit, after)
+            return _request_store(request).list_documents(limit, after)
         except (ValidationError, SQLAlchemyError) as exc:
             raise _service_unavailable(exc) from exc
 
@@ -151,10 +172,10 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
 
     @router.get("/{document_id}")
     def document_status(
-        document_id: UUID, response: Response
+        document_id: UUID, response: Response, request: Request
     ) -> FailedDocumentStatus | DocumentSummary:
         try:
-            summary = get_document_store().get(document_id)
+            summary = _request_store(request).get(document_id)
         except (ValidationError, SQLAlchemyError) as exc:
             raise _service_unavailable(exc) from exc
         if summary is None:
@@ -164,10 +185,10 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
 
     @router.post("/{document_id}/replay", status_code=202)
     def replay_document(
-        document_id: UUID, replay: ReplayRequest, response: Response
+        document_id: UUID, replay: ReplayRequest, response: Response, request: Request
     ) -> DocumentSummary:
         try:
-            summary = get_document_store().replay(document_id, replay.failure_token)
+            summary = _request_store(request).replay(document_id, replay.failure_token)
         except ReplayConflict as exc:
             raise HTTPException(
                 status_code=409, detail="This failure is no longer eligible for replay."
@@ -180,9 +201,9 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
         return summary
 
     @router.get("/{document_id}/extraction")
-    def document_extraction(document_id: UUID) -> ExtractedDocument:
+    def document_extraction(document_id: UUID, request: Request) -> ExtractedDocument:
         try:
-            result = get_document_store().get_extraction(document_id)
+            result = _request_store(request).get_extraction(document_id)
         except (ValidationError, SQLAlchemyError) as exc:
             raise _service_unavailable(exc) from exc
         if result is None:
@@ -202,12 +223,13 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
     def page_preview(
         document_id: UUID,
         page_number: Annotated[int, BeforeValidator(_validate_page_number), Path(ge=1)],
+        request: Request,
     ) -> Response:
         try:
             png = render_document_page(
                 document_id,
                 page_number,
-                store=get_document_store(),
+                store=_request_store(request),
                 get_storage=get_document_storage,
                 max_upload_bytes=max_upload_bytes,
                 timeout_seconds=settings.extraction_timeout_seconds,
