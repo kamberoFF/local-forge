@@ -2,7 +2,9 @@ import { useSearchParams } from '@solidjs/router';
 import { createEffect, createSignal, onSettled, Show } from 'solid-js';
 
 import {
+  deleteDocument,
   DocumentApiError,
+  getDeletionStatus,
   getExtractionUrl,
   getStatus,
   isDocumentId,
@@ -43,6 +45,8 @@ type StatusMonitor = {
   followUntilFinished: boolean;
   timer?: ReturnType<typeof setTimeout>;
 };
+type CleanupMonitor = Pick<StatusMonitor, 'controller' | 'timer'>;
+type DeletionFeedback = 'submitting' | 'failed' | 'pending' | 'status-error' | 'completed';
 type CollectionRequest = {
   controller: AbortController;
   updates: Map<string, DocumentSummary>;
@@ -52,7 +56,7 @@ export default function DocumentUpload() {
   const [search, setSearch] = useSearchParams();
   const selectedId = () => {
     const id = search.document;
-    return typeof id === 'string' && isDocumentId(id) ? id : undefined;
+    return typeof id === 'string' && isDocumentId(id) ? id.toLowerCase() : undefined;
   };
   const [document, setDocument] = createSignal<DocumentStatus>();
   const [uploading, setUploading] = createSignal(false);
@@ -63,12 +67,21 @@ export default function DocumentUpload() {
   const [page, setPage] = createSignal<DocumentPage>({ items: [], next_cursor: null });
   const [loadingCollection, setLoadingCollection] = createSignal(true);
   const [collectionError, setCollectionError] = createSignal(false);
+  const [confirmation, setConfirmation] = createSignal<DocumentStatus>();
+  const [deletionFeedback, setDeletionFeedback] = createSignal<DeletionFeedback>();
   let upload: AbortController | undefined;
   let currentSelection: string | undefined;
+  let selectionRevision = 0;
   const monitors = new Map<string, StatusMonitor>();
+  const deletions = new Map<string, AbortController>();
+  const removedIds = new Set<string>();
+  let cleanupMonitor: CleanupMonitor | undefined;
   let replay: AbortController | undefined;
   let collectionRequest: CollectionRequest | undefined;
   let statusView: HTMLDivElement | undefined;
+  let deleteTrigger: HTMLButtonElement | undefined;
+  let deleteDialog: HTMLDialogElement | undefined;
+  let cancelButton: HTMLButtonElement | undefined;
 
   async function loadPage(cursor: string | null) {
     if (collectionRequest) return;
@@ -84,9 +97,9 @@ export default function DocumentUpload() {
       const next = await listDocuments(cursor, signal);
       if (signal.aborted) return;
       setPage((previous) => {
-        const items = next.items.map((item) =>
-          request.updates.get(item.document_id) ?? item,
-        );
+        const items = next.items
+          .filter((item) => !removedIds.has(item.document_id))
+          .map((item) => request.updates.get(item.document_id) ?? item);
         return {
           items: cursor === null ? items : [...previous.items, ...items],
           next_cursor: next.next_cursor,
@@ -145,7 +158,7 @@ export default function DocumentUpload() {
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof DocumentApiError && error.status === 404) {
-        if (currentSelection === id) setStatusError('This document could not be found.');
+        if (currentSelection === id) setStatusError('This document is unavailable.');
         stopMonitoring(id);
         return;
       }
@@ -167,6 +180,93 @@ export default function DocumentUpload() {
     void poll(id, monitor);
   }
 
+  function closeConfirmation() {
+    if (deleteDialog?.open) deleteDialog.close();
+    setConfirmation(undefined);
+  }
+
+  function cancelConfirmation() {
+    closeConfirmation();
+    deleteTrigger?.focus();
+  }
+
+  function confirmDeletion(target: DocumentStatus) {
+    if (target.document_id !== currentSelection || deletions.has(target.document_id)) return;
+    setConfirmation(target);
+    deleteDialog?.showModal();
+    cancelButton?.focus();
+  }
+
+  function stopCleanupMonitoring() {
+    cleanupMonitor?.controller.abort();
+    clearTimeout(cleanupMonitor?.timer);
+    cleanupMonitor = undefined;
+  }
+
+  async function pollCleanup(id: string, monitor: CleanupMonitor) {
+    const { signal } = monitor.controller;
+    try {
+      const status = await getDeletionStatus(id, signal);
+      if (signal.aborted) return;
+      setDeletionFeedback(status);
+      if (status === 'completed') {
+        stopCleanupMonitoring();
+        return;
+      }
+    } catch {
+      if (signal.aborted) return;
+      setDeletionFeedback('status-error');
+    }
+    monitor.timer = setTimeout(() => void pollCleanup(id, monitor), 1500);
+  }
+
+  async function submitDeletion() {
+    const target = confirmation();
+    if (!target) return;
+    const id = target.document_id;
+    if (id !== currentSelection || deletions.has(id)) return;
+    const revision = selectionRevision;
+    const controller = new AbortController();
+    const { signal } = controller;
+    deletions.set(id, controller);
+    closeConfirmation();
+    statusView?.focus();
+    setDeletionFeedback('submitting');
+    try {
+      const status = await deleteDocument(id, signal);
+      if (signal.aborted) return;
+      removedIds.add(id);
+      stopMonitoring(id);
+      setPage((previous) => ({
+        ...previous,
+        items: previous.items.filter((item) => item.document_id !== id),
+      }));
+      if (currentSelection !== id) return;
+      replay?.abort();
+      replay = undefined;
+      setReplaying(false);
+      setDocument(undefined);
+      if (selectionRevision !== revision) {
+        setDeletionFeedback(undefined);
+        setStatusError('This document is unavailable.');
+        return;
+      }
+      setStatusError('');
+      setDeletionFeedback(status);
+      if (status === 'pending') {
+        const monitor = { controller: new AbortController() };
+        cleanupMonitor = monitor;
+        void pollCleanup(id, monitor);
+      }
+    } catch {
+      if (!signal.aborted && currentSelection === id) {
+        setDeletionFeedback(selectionRevision === revision ? 'failed' : undefined);
+      }
+    } finally {
+      deletions.delete(id);
+    }
+  }
+
   function selectDocument(id?: string, accepted?: DocumentStatus) {
     if (
       currentSelection &&
@@ -176,13 +276,21 @@ export default function DocumentUpload() {
       stopMonitoring(currentSelection);
     }
     currentSelection = id;
+    selectionRevision++;
+    closeConfirmation();
+    stopCleanupMonitoring();
+    setDeletionFeedback(id && deletions.has(id) ? 'submitting' : undefined);
     replay?.abort();
     replay = undefined;
     setReplaying(false);
     setReplayError(false);
     setStatusError('');
     setDocument(accepted);
-    if (id) startMonitoring(id, accepted !== undefined);
+    if (id && removedIds.has(id)) {
+      setStatusError('This document is unavailable.');
+    } else if (id) {
+      startMonitoring(id, accepted !== undefined);
+    }
   }
 
   createEffect(selectedId, (id) => {
@@ -207,6 +315,8 @@ export default function DocumentUpload() {
       upload?.abort();
       replay?.abort();
       collectionRequest?.controller.abort();
+      stopCleanupMonitoring();
+      for (const request of deletions.values()) request.abort();
       for (const id of monitors.keys()) stopMonitoring(id);
     };
   });
@@ -330,14 +440,38 @@ export default function DocumentUpload() {
                 onReplay={replayFailure}
                 onCheckStatus={startMonitoring}
               />
+              <button
+                class="mt-4 block rounded-lg border border-red-200 px-3 py-2 text-sm font-semibold text-red-800 hover:bg-red-50 disabled:opacity-50"
+                type="button"
+                ref={deleteTrigger}
+                disabled={deletionFeedback() === 'submitting'}
+                onClick={() => confirmDeletion(current())}
+              >
+                {deletionFeedback() === 'submitting' ? 'Deleting document…' :
+                  deletionFeedback() === 'failed' ? 'Retry deletion' : 'Delete document'}
+              </button>
+              <Show when={deletionFeedback() === 'failed'}>
+                <p role="alert" class="mt-2 text-sm text-red-700">
+                  Could not delete the document. Try again.
+                </p>
+              </Show>
             </section>
           )}
         </Show>
         <Show when={statusError()}>
           <p class="mt-4 text-sm text-red-700">{statusError()}</p>
         </Show>
-        <Show when={selectedId() && !document() && !statusError()}>
+        <Show when={selectedId() && !document() && !statusError() && !deletionFeedback()}>
           <p class="mt-4 text-sm text-slate-700">Checking processing status…</p>
+        </Show>
+        <Show when={deletionFeedback() === 'pending' || deletionFeedback() === 'status-error'}>
+          <p class="mt-4 text-sm text-slate-700">Original PDF cleanup is pending.</p>
+        </Show>
+        <Show when={deletionFeedback() === 'status-error'}>
+          <p class="mt-2 text-sm text-red-700">Could not check original PDF cleanup. Retrying…</p>
+        </Show>
+        <Show when={deletionFeedback() === 'completed'}>
+          <p class="mt-4 text-sm text-slate-700">Document deleted and original PDF removed.</p>
         </Show>
       </div>
       <DocumentCollection
@@ -347,6 +481,39 @@ export default function DocumentUpload() {
         onLoadMore={() => void loadPage(page().next_cursor)}
         onSelect={focusSelection}
       />
+      <dialog
+        ref={deleteDialog}
+        aria-labelledby="delete-document-heading"
+        aria-describedby="delete-document-description"
+        class="m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl border border-slate-200 bg-white p-6 text-slate-900 shadow-xl backdrop:bg-slate-950/50"
+        onCancel={(event) => {
+          event.preventDefault();
+          cancelConfirmation();
+        }}
+      >
+        <h2 id="delete-document-heading" class="text-lg font-semibold">Delete document?</h2>
+        <p id="delete-document-description" class="mt-3 break-words text-sm text-slate-700">
+          Permanently remove <strong>{confirmation()?.filename || 'Uploaded PDF'}</strong>, its
+          extracted data, and its original PDF? This cannot be undone.
+        </p>
+        <div class="mt-6 flex flex-wrap justify-end gap-3">
+          <button
+            type="button"
+            ref={cancelButton}
+            class="rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold hover:bg-slate-50"
+            onClick={cancelConfirmation}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="rounded-lg bg-red-700 px-3 py-2 text-sm font-semibold text-white hover:bg-red-800"
+            onClick={() => void submitDeletion()}
+          >
+            Delete permanently
+          </button>
+        </div>
+      </dialog>
     </>
   );
 }

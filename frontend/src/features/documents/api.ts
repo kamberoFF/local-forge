@@ -110,17 +110,17 @@ function parseAcceptance(value: unknown) {
   return summary;
 }
 
-async function request(
+async function requestResponse(
   path: string,
   init: RequestInit,
   signal: AbortSignal,
-): Promise<unknown> {
+): Promise<Response> {
   const response = await fetch(path, {
     ...init,
     signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
   });
-  const value: unknown = await response.json().catch(() => undefined);
   if (!response.ok) {
+    const value: unknown = await response.json().catch(() => undefined);
     const detail =
       typeof value === 'object' && value !== null && 'detail' in value
         ? value.detail
@@ -132,7 +132,42 @@ async function request(
       response.status,
     );
   }
-  return value;
+  return response;
+}
+
+async function request(path: string, init: RequestInit, signal: AbortSignal): Promise<unknown> {
+  const response = await requestResponse(path, init, signal);
+  return response.json().catch(() => undefined);
+}
+
+type DeletionStatus = 'pending' | 'completed';
+
+function deletionPath(id: string): string {
+  return `${documentsPath}/${encodeURIComponent(id.toLowerCase())}/deletion`;
+}
+
+export async function deleteDocument(id: string, signal: AbortSignal): Promise<DeletionStatus> {
+  const response = await requestResponse(
+    `${documentsPath}/${encodeURIComponent(id)}`, { method: 'DELETE' }, signal,
+  );
+  if (response.status === 204) return 'completed';
+  if (response.status === 202 && response.headers.get('Location') === deletionPath(id)) {
+    return 'pending';
+  }
+  throw new Error('The server returned an invalid document deletion response.');
+}
+
+export async function getDeletionStatus(id: string, signal: AbortSignal): Promise<DeletionStatus> {
+  const response = await requestResponse(deletionPath(id), { cache: 'no-store' }, signal);
+  if (response.status === 204) return 'completed';
+  if (response.status === 200) {
+    const value: unknown = await response.json();
+    if (
+      typeof value === 'object' && value !== null &&
+      'status' in value && value.status === 'pending' && Object.keys(value).length === 1
+    ) return 'pending';
+  }
+  throw new Error('The server returned an invalid document cleanup status.');
 }
 
 export async function listDocuments(
