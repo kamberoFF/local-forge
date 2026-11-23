@@ -1,0 +1,194 @@
+{
+  "poll_interval_ms": 100,
+  "samples": [
+    {
+      "filename": "Archive handbook.pdf",
+      "document_id": "344c3d6f-b456-4584-a098-08bb1e2a7dc3",
+      "chunks": 2,
+      "delete_ms": 15.467,
+      "cleanup_ms": 859.012,
+      "polls": 9
+    },
+    {
+      "filename": "Terrapin field guide.pdf",
+      "document_id": "fa899b2f-0281-4bae-9770-e6a13c1b3c29",
+      "chunks": 2,
+      "delete_ms": 8.562,
+      "cleanup_ms": 1065.049,
+      "polls": 11
+    },
+    {
+      "filename": "Field journal 01.pdf",
+      "document_id": "f6c9186f-09a5-41b8-92ee-11245c88509e",
+      "chunks": 200,
+      "delete_ms": 23.701,
+      "cleanup_ms": 962.568,
+      "polls": 10
+    },
+    {
+      "filename": "Field journal 03.pdf",
+      "document_id": "034d58c2-009a-4404-ae1a-9e9450fd9d3e",
+      "chunks": 200,
+      "delete_ms": 20.715,
+      "cleanup_ms": 955.815,
+      "polls": 10
+    },
+    {
+      "filename": "Field journal 05.pdf",
+      "document_id": "32a41958-9ffc-47e4-8535-8f181b3903df",
+      "chunks": 200,
+      "delete_ms": 21.488,
+      "cleanup_ms": 1065.736,
+      "polls": 11
+    },
+    {
+      "filename": "Field journal 07.pdf",
+      "document_id": "91b075b9-1dda-4809-ac9d-bf74b4bc1142",
+      "chunks": 200,
+      "delete_ms": 25.673,
+      "cleanup_ms": 958.55,
+      "polls": 10
+    },
+    {
+      "filename": "Field journal 09.pdf",
+      "document_id": "55a74c48-e0a9-4a97-ac1b-78fbf10a50d0",
+      "chunks": 200,
+      "delete_ms": 27.763,
+      "cleanup_ms": 961.305,
+      "polls": 10
+    },
+    {
+      "filename": "Field journal 11.pdf",
+      "document_id": "c3fb2743-94bc-4e71-96d6-bb7dd103fee5",
+      "chunks": 200,
+      "delete_ms": 23.632,
+      "cleanup_ms": 1064.285,
+      "polls": 11
+    },
+    {
+      "filename": "Field journal 13.pdf",
+      "document_id": "49f7c03d-9e53-43d7-b17e-498cd4c76617",
+      "chunks": 200,
+      "delete_ms": 22.698,
+      "cleanup_ms": 963.569,
+      "polls": 10
+    },
+    {
+      "filename": "Field journal 15.pdf",
+      "document_id": "e6227798-1a26-44e6-81b6-1cad93e9a7a0",
+      "chunks": 200,
+      "delete_ms": 16.132,
+      "cleanup_ms": 958.164,
+      "polls": 10
+    },
+    {
+      "filename": "Field journal 17.pdf",
+      "document_id": "af71fca6-dd2b-4298-bfc5-755fd0ed6148",
+      "chunks": 200,
+      "delete_ms": 18.588,
+      "cleanup_ms": 1065.802,
+      "polls": 11
+    },
+    {
+      "filename": "Field journal 19.pdf",
+      "document_id": "42ff03cf-051e-467d-97cc-7b957456dd4c",
+      "chunks": 200,
+      "delete_ms": 20.601,
+      "cleanup_ms": 960.326,
+      "polls": 10
+    },
+    {
+      "filename": "Field journal 21.pdf",
+      "document_id": "2b8ec7db-d83b-48b4-a3e4-97982d435312",
+      "chunks": 200,
+      "delete_ms": 20.853,
+      "cleanup_ms": 959.725,
+      "polls": 10
+    },
+    {
+      "filename": "Field journal 23.pdf",
+      "document_id": "cdd9351b-5969-4453-8000-0ca80a7e0768",
+      "chunks": 200,
+      "delete_ms": 18.904,
+      "cleanup_ms": 1066.582,
+      "polls": 11
+    },
+    {
+      "filename": "Field journal 25.pdf",
+      "document_id": "1a28efff-179f-401d-aaf5-5be3100987b2",
+      "chunks": 200,
+      "delete_ms": 19.339,
+      "cleanup_ms": 958.184,
+      "polls": 10
+    },
+    {
+      "filename": "Field journal 27.pdf",
+      "document_id": "808b3fa6-9aba-464f-8054-a146d93f15c8",
+      "chunks": 200,
+      "delete_ms": 19.1,
+      "cleanup_ms": 956.859,
+      "polls": 10
+    },
+    {
+      "filename": "Field journal 29.pdf",
+      "document_id": "bd4a69ec-f332-49d1-b22d-abc0076a91c0",
+      "chunks": 200,
+      "delete_ms": 19.971,
+      "cleanup_ms": 1064.964,
+      "polls": 11
+    },
+    {
+      "filename": "Field journal 31.pdf",
+      "document_id": "d733a403-c597-4856-b547-3b90b99d12a6",
+      "chunks": 200,
+      "delete_ms": 23.692,
+      "cleanup_ms": 959.867,
+      "polls": 10
+    },
+    {
+      "filename": "Field journal 33.pdf",
+      "document_id": "a2bd7382-4964-497c-a54b-5e46c6d5d731",
+      "chunks": 200,
+      "delete_ms": 19.415,
+      "cleanup_ms": 960.624,
+      "polls": 10
+    },
+    {
+      "filename": "Field journal 35.pdf",
+      "document_id": "595c5628-b6e6-4ec3-8260-94d23e92f7f6",
+      "chunks": 200,
+      "delete_ms": 22.355,
+      "cleanup_ms": 1063.549,
+      "polls": 11
+    },
+    {
+      "filename": "Field journal 37.pdf",
+      "document_id": "e01db5a6-b804-450b-b6e2-4c29e9363cf2",
+      "chunks": 200,
+      "delete_ms": 19.222,
+      "cleanup_ms": 960.5,
+      "polls": 10
+    },
+    {
+      "filename": "Field journal 50.pdf",
+      "document_id": "7ad340e8-6179-4b07-b894-2561eb8618ee",
+      "chunks": 196,
+      "delete_ms": 19.393,
+      "cleanup_ms": 958.545,
+      "polls": 10
+    }
+  ],
+  "failures": 0,
+  "delete_ms": {
+    "median": 20.286,
+    "p95": 25.673,
+    "min": 8.562,
+    "max": 27.763
+  },
+  "cleanup_ms": {
+    "median": 960.562,
+    "p95": 1065.802,
+    "min": 859.012,
+    "max": 1066.582
+  }
+}
