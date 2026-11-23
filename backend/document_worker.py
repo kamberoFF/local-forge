@@ -9,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from document_broker import connect_broker as connect_broker
 from document_broker import publish_message
+from document_lifecycle import DocumentLifecycle, LifecycleService
 from document_models import (
     DeadLetter,
     ExtractedDocument,
@@ -25,6 +26,7 @@ from pdf_runner import PdfRunnerError, PdfRunnerUnavailable, run_pdf_extraction
 WORK_QUEUE = "local-forge.documents.extract"
 DEAD_LETTER_QUEUE = "local-forge.documents.dead"
 _logger = logging.getLogger(__name__)
+_lifecycle = DocumentLifecycle(LifecycleService.WORKER)
 
 
 def _recover_upload(store: DocumentStore, storage: DocumentStorage) -> None:
@@ -35,11 +37,10 @@ def _recover_upload(store: DocumentStore, storage: DocumentStorage) -> None:
     try:
         stored = storage.has_original(document_id, byte_size)
     except DocumentStorageError:
-        _logger.warning("Could not verify the original for document %s.", document_id)
+        _lifecycle.upload_unavailable(document_id)
         return
     if stored:
         store.confirm_upload(document_id)
-        _logger.info("Recovered upload for document %s.", document_id)
 
 
 def process_document(
@@ -66,12 +67,7 @@ def process_document(
         )
     except PdfExtractionError as exc:
         outcome = exc.code
-    except (DocumentStorageError, PdfRunnerError, PdfRunnerUnavailable) as exc:
-        _logger.warning(
-            "Extraction attempt failed for document %s (%s).",
-            message.document_id,
-            type(exc).__name__,
-        )
+    except DocumentStorageError, PdfRunnerError, PdfRunnerUnavailable:
         outcome = ProcessingError.UNAVAILABLE
     store.finish(message, outcome)
 
@@ -111,7 +107,7 @@ async def _run_session(
         try:
             message = JobMessage.model_validate_json(delivery.body)
         except ValidationError:
-            _logger.warning("Dead-lettering a malformed PDF job message.")
+            _lifecycle.invalid_job_message()
             await publish_message(
                 channel, DEAD_LETTER_QUEUE, b'{"error_code":"invalid_job_message"}'
             )
@@ -123,7 +119,7 @@ async def _run_session(
 async def _run_worker() -> None:
     settings = WorkerSettings()
     documents = DocumentSettings()
-    store = DocumentStore(settings)
+    store = DocumentStore(settings, lifecycle=_lifecycle)
     storage = DocumentStorage(settings)
     while True:
         try:

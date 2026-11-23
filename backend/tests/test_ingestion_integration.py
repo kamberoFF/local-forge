@@ -5,7 +5,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from io import BytesIO
 from threading import Barrier
 from time import monotonic, sleep
@@ -42,8 +42,8 @@ def _wait_for(observe, *, timeout=25):
     pytest.fail("Timed out waiting for document processing.")
 
 
-def _upload(client: TestClient, data: bytes) -> str:
-    response = client.post("/api/documents", files={"file": ("sample.pdf", data)})
+def _upload(client: TestClient, data: bytes, filename="sample.pdf") -> str:
+    response = client.post("/api/documents", files={"file": (filename, data)})
     assert response.status_code == 202, response.text
     document_id = response.json()["document_id"]
     assert response.headers["location"] == f"/api/documents/{document_id}"
@@ -88,6 +88,29 @@ def _execute_sql(settings: WorkerSettings, sql: str, **params):
             connection.execute(text(sql), params)
     finally:
         engine.dispose()
+
+
+def _request_time(settings: WorkerSettings, document_id: str):
+    engine = create_engine(settings.database_url)
+    try:
+        with engine.connect() as connection:
+            return connection.scalar(
+                text(
+                    "SELECT extraction_requested_at FROM documents "
+                    "WHERE document_id = :id"
+                ),
+                {"id": document_id},
+            )
+    finally:
+        engine.dispose()
+
+
+def _lifecycle_records(log: str) -> list[dict]:
+    return [
+        json.loads(line)
+        for line in log.splitlines()
+        if line.startswith('{"timestamp":')
+    ]
 
 
 async def _open_channel(broker):
@@ -155,7 +178,7 @@ def services(monkeypatch):
 
 
 def test_worker_recovers_original_after_upload_is_interrupted(
-    services, tmp_path, monkeypatch
+    services, tmp_path, monkeypatch, capsys
 ):
     settings, minio, created_ids = services
     with pymupdf.open() as pdf:
@@ -184,6 +207,8 @@ def test_worker_recovers_original_after_upload_is_interrupted(
         assert _status(client, str(document_id))["attempts"] == 0
         assert client.get("/api/documents").json() == {"items": [], "next_cursor": None}
         assert DocumentStore(settings).reserve_dispatch() is None
+        request_time = _request_time(settings, str(document_id))
+        assert request_time is not None
 
         engine = create_engine(settings.database_url)
         try:
@@ -206,15 +231,51 @@ def test_worker_recovers_original_after_upload_is_interrupted(
             assert client.get("/api/documents").json()["items"][0][
                 "document_id"
             ] == str(document_id)
+            _wait_for(
+                lambda: (
+                    '"event":"extraction_finished"'
+                    in (tmp_path / "worker.log").read_text()
+                    or None
+                )
+            )
+
+        store = get_document_store()
+        store.confirm_upload(document_id)
+        assert _request_time(settings, str(document_id)) == request_time
+
+    api_log = capsys.readouterr().err
+    worker_log = (tmp_path / "worker.log").read_text()
+    reserved, unavailable = _lifecycle_records(api_log)
+    confirmed, claimed, completed = _lifecycle_records(worker_log)
+    assert [
+        row["event"] for row in (reserved, unavailable, confirmed, claimed, completed)
+    ] == [
+        "upload_reserved",
+        "upload_unavailable",
+        "upload_confirmed",
+        "extraction_claimed",
+        "extraction_finished",
+    ]
+    assert {row["service"] for row in (reserved, unavailable)} == {"api"}
+    assert {row["service"] for row in (confirmed, claimed, completed)} == {
+        "extraction_worker"
+    }
+    assert all(
+        row["document_id"] == str(document_id)
+        for row in (reserved, unavailable, confirmed, claimed, completed)
+    )
+    assert reserved["dispatch_id"] == confirmed["dispatch_id"] == claimed["dispatch_id"]
+    assert unavailable["error_code"] == "upload_unavailable"
+    assert "Simulated interruption after the object write" not in api_log
 
 
 def test_real_worker_recovers_and_persists_processing_outcomes(
-    services, tmp_path, monkeypatch
+    services, tmp_path, monkeypatch, capsys
 ):
     settings, minio, created_ids = services
     with pymupdf.open() as pdf:
-        pdf.set_metadata({"title": "Integration PDF"})
-        pdf.new_page().insert_text((72, 72), "Stored page")
+        pdf.set_metadata({"title": "Private integration PDF metadata"})
+        pdf.new_page().insert_text((72, 72), "Private stored page text")
         pdf.new_page()
         original = pdf.tobytes()
 
@@ -243,7 +304,7 @@ def test_real_worker_recovers_and_persists_processing_outcomes(
         get_document_store.cache_clear()
 
         def upload(data):
-            document_id = _upload(client, data)
+            document_id = _upload(client, data, "private-filename.pdf")
             created_ids.append(UUID(document_id))
             return document_id
 
@@ -284,6 +345,7 @@ def test_real_worker_recovers_and_persists_processing_outcomes(
         invalid = upload(b"%PDF-1.7\ntruncated")
         retry = upload(original)
         exhausted = upload(original)
+        retry_request_time = _request_time(settings, retry)
         for document_id in (retry, exhausted):
             minio.remove_object(settings.minio_bucket, f"{document_id}.pdf")
 
@@ -292,6 +354,8 @@ def test_real_worker_recovers_and_persists_processing_outcomes(
             get_document_storage().save(UUID(retry), original)
             _wait_for_status(client, good, "completed", 1)
             _wait_for_status(client, retry, "completed", 2)
+            assert retry_request_time is not None
+            assert _request_time(settings, retry) == retry_request_time
             _wait_for_status(client, interrupted, "completed", 2)
             failure = _wait_for_status(client, invalid, "failed", 1)
             assert failure["error_code"] == "invalid"
@@ -318,6 +382,92 @@ def test_real_worker_recovers_and_persists_processing_outcomes(
                 return True if not expected else None
 
             _wait_for(read_dead_letters)
+            invalid_status = _failure_with_notification(client, invalid)
+            _failure_with_notification(client, exhausted)
+            _wait_for(
+                lambda: (
+                    (tmp_path / "worker.log")
+                    .read_text()
+                    .count('"event":"failure_notification_confirmed"')
+                    == 2
+                    or None
+                )
+            )
+
+    api_log = capsys.readouterr().err
+    worker_log = (tmp_path / "worker.log").read_text()
+    records = _lifecycle_records(api_log) + _lifecycle_records(worker_log)
+    reservation, confirmation, claim, failure, notification = [
+        row for row in records if row["document_id"] == invalid
+    ]
+    assert [
+        row["event"]
+        for row in (reservation, confirmation, claim, failure, notification)
+    ] == [
+        "upload_reserved",
+        "upload_confirmed",
+        "extraction_claimed",
+        "extraction_finished",
+        "failure_notification_confirmed",
+    ]
+    assert {row["service"] for row in (reservation, confirmation)} == {"api"}
+    assert {row["service"] for row in (claim, failure, notification)} == {
+        "extraction_worker"
+    }
+    assert (
+        len({row["dispatch_id"] for row in (reservation, confirmation, claim, failure)})
+        == 1
+    )
+    assert failure["outcome"] == "failed"
+    assert failure["error_code"] == "invalid"
+    assert (
+        failure["next_dispatch_id"]
+        == notification["dispatch_id"]
+        == invalid_status["failure_token"]
+    )
+    assert all(
+        datetime.fromisoformat(row["timestamp"]).utcoffset() == timedelta(0)
+        for row in records
+    )
+    assert all(
+        row.keys()
+        <= {
+            "timestamp",
+            "event",
+            "service",
+            "document_id",
+            "dispatch_id",
+            "attempt",
+            "next_dispatch_id",
+            "error_code",
+            "outcome",
+        }
+        for row in records
+    )
+    good_events = [row["event"] for row in records if row["document_id"] == good]
+    assert good_events == [
+        "upload_reserved",
+        "upload_confirmed",
+        "extraction_claimed",
+        "extraction_finished",
+    ]
+    recovered_retry, recovered_claim, recovered_finish = [
+        row
+        for row in _lifecycle_records(worker_log)
+        if row["document_id"] == interrupted
+    ]
+    assert recovered_retry["event"] == "extraction_retry_scheduled"
+    assert recovered_retry["error_code"] == "processing_interrupted"
+    assert recovered_retry["attempt"] == 1
+    assert recovered_retry["dispatch_id"] == str(stale.dispatch_id)
+    assert recovered_retry["next_dispatch_id"] == recovered_claim["dispatch_id"]
+    assert recovered_finish["outcome"] == "completed"
+    for sentinel in (
+        "private-filename.pdf",
+        "Private stored page text",
+        "Private integration PDF metadata",
+    ):
+        assert sentinel not in api_log + worker_log
 
     get_document_store.cache_clear()
     with TestClient(app) as fresh_client:
@@ -325,11 +475,11 @@ def test_real_worker_recovers_and_persists_processing_outcomes(
         assert result.status_code == 200
         extraction = result.json()
         assert extraction["document_id"] == good
-        assert extraction["metadata"]["title"] == "Integration PDF"
+        assert extraction["metadata"]["title"] == "Private integration PDF metadata"
         assert [
             (page["page_number"], page["text"].strip()) for page in extraction["pages"]
         ] == [
-            (1, "Stored page"),
+            (1, "Private stored page text"),
             (2, ""),
         ]
 
@@ -431,7 +581,7 @@ def test_collection_pages_tied_and_undated_uploads_during_new_upload(services):
 
 
 def test_failed_replay_rejects_pending_notification_duplicates_and_stale_jobs(
-    services, tmp_path
+    services, tmp_path, capsys
 ):
     settings, _, created_ids = services
     original = b"%PDF-1.7\ntruncated"
@@ -440,6 +590,7 @@ def test_failed_replay_rejects_pending_notification_duplicates_and_stale_jobs(
     with TestClient(app) as client, asyncio.Runner() as runner, ExitStack() as cleanup:
         invalid = _upload(client, original)
         created_ids.append(UUID(invalid))
+        original_request_time = _request_time(settings, invalid)
         missing = _replay(client, str(uuid4()), str(uuid4()))
         assert missing.status_code == 404
         assert _replay(client, invalid, str(uuid4())).status_code == 409
@@ -479,6 +630,13 @@ def test_failed_replay_rejects_pending_notification_duplicates_and_stale_jobs(
             "error_code": None,
         }
         assert "failure_token" not in _status(client, invalid)
+        replay_time = _request_time(settings, invalid)
+        assert original_request_time < replay_time
+        (_, _, replay_record) = _lifecycle_records(capsys.readouterr().err)
+        assert replay_record["event"] == "extraction_replay_accepted"
+        assert replay_record["document_id"] == invalid
+        assert replay_record["dispatch_id"] == token
+        assert datetime.fromisoformat(replay_record["timestamp"]) == replay_time
 
         # Hold the new dispatch so the real worker sees the stale delivery first.
         _execute_sql(
@@ -536,6 +694,12 @@ def test_failed_replay_rejects_pending_notification_duplicates_and_stale_jobs(
 
             _wait_for(saw_marker)
             assert _status(client, invalid)["attempts"] == 0
+            (diagnostic,) = _lifecycle_records(worker_log.read_text())
+            assert (
+                diagnostic["event"] == diagnostic["error_code"] == "invalid_job_message"
+            )
+            assert diagnostic.keys() == {"timestamp", "event", "service", "error_code"}
+            assert "invalid-marker" not in worker_log.read_text()
             _execute_sql(
                 settings,
                 "UPDATE documents SET dispatch_at = clock_timestamp() "
@@ -546,12 +710,19 @@ def test_failed_replay_rejects_pending_notification_duplicates_and_stale_jobs(
             assert next_failure["attempts"] == 1
             assert next_failure["error_code"] == "invalid"
             assert next_failure["failure_token"] != token
+            assert _request_time(settings, invalid) == replay_time
             assert _replay(client, invalid, token).status_code == 409
         assert (
             _replay(client, invalid, next_failure["failure_token"]).status_code == 202
         )
         current_job = store.reserve_dispatch()
         assert isinstance(current_job, JobMessage)
+        claim = next(
+            row
+            for row in _lifecycle_records(worker_log.read_text())
+            if row["event"] == "extraction_claimed"
+        )
+        assert replay_record["next_dispatch_id"] == claim["dispatch_id"]
         assert store.claim(current_job, timedelta(seconds=30))
         store.finish(old_job, PdfErrorCode.INVALID)
         assert _status(client, invalid)["status"] == "processing"
