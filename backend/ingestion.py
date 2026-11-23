@@ -3,7 +3,7 @@ from binascii import Error as Base64Error
 from contextvars import ContextVar
 from functools import cache
 from time import monotonic
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import (
@@ -232,6 +232,34 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
                 headers={"Location": f"/api/documents/{document_id}/deletion"},
             )
         return Response(status_code=204)
+
+    def document_deletion_status(
+        document_id: UUID,
+    ) -> dict[str, Literal["pending"]] | Response:
+        try:
+            pending = get_document_store().deletion_pending(document_id)
+        except DeletionConflict as exc:
+            raise HTTPException(
+                status_code=409, detail="Document still exists."
+            ) from exc
+        except (ValidationError, SQLAlchemyError) as exc:
+            raise _service_unavailable(exc) from exc
+        if pending:
+            return {"status": "pending"}
+        return Response(status_code=204)
+
+    router.add_api_route(
+        "/{document_id}/deletion",
+        document_deletion_status,
+        methods=["GET"],
+        response_model=dict[str, Literal["pending"]],
+        responses={
+            204: {"description": "Document absent and original cleanup complete"},
+            409: {"description": "Document still exists"},
+            503: {"description": "Document services unavailable"},
+        },
+        route_class_override=_NoStoreRoute,
+    )
 
     @router.post("/{document_id}/replay", status_code=202)
     def replay_document(

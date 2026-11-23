@@ -4,9 +4,11 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     create_engine,
+    delete,
     func,
     select,
     tuple_,
+    union_all,
 )
 from sqlalchemy.orm import sessionmaker
 
@@ -36,12 +38,19 @@ _MAX_ATTEMPTS = 3
 _DELIVERY_TIMEOUT = timedelta(seconds=30)
 _UPLOAD_GRACE_PERIOD = timedelta(seconds=30)
 _UPLOAD_RECHECK_INTERVAL = timedelta(minutes=5)
+_CLEANUP_LEASE = timedelta(seconds=30)
 
 
 @dataclass(frozen=True)
 class ClaimedDocument:
     filename: str | None
     byte_size: int
+
+
+@dataclass(frozen=True)
+class CleanupLease:
+    document_id: UUID
+    token: UUID
 
 
 class ReplayConflict(Exception):
@@ -259,14 +268,92 @@ class DocumentStore:
         return True
 
     def existing_document_ids(self, ids: tuple[UUID, ...]) -> set[UUID]:
+        """Return IDs whose storage keys are protected by an upload or cleanup."""
         with self._sessions() as session:
             return set(
                 session.scalars(
-                    select(StoredDocument.document_id).where(
-                        StoredDocument.document_id.in_(ids)
+                    union_all(
+                        select(StoredDocument.document_id).where(
+                            StoredDocument.document_id.in_(ids)
+                        ),
+                        select(DocumentCleanup.document_id).where(
+                            DocumentCleanup.document_id.in_(ids)
+                        ),
                     )
                 )
             )
+
+    def deletion_pending(self, document_id: UUID) -> bool:
+        with self._sessions() as session:
+            active, pending = session.execute(
+                select(
+                    select(StoredDocument.document_id)
+                    .where(StoredDocument.document_id == document_id)
+                    .exists(),
+                    select(DocumentCleanup.document_id)
+                    .where(DocumentCleanup.document_id == document_id)
+                    .exists(),
+                )
+            ).one()
+        if active:
+            raise DeletionConflict
+        return pending
+
+    def reserve_cleanup(self) -> CleanupLease | None:
+        with self._sessions.begin() as session:
+            now = session.scalar(select(func.clock_timestamp()))
+            task = session.scalar(
+                select(DocumentCleanup)
+                .where(
+                    DocumentCleanup.next_attempt_at <= now,
+                    (DocumentCleanup.lease_expires_at.is_(None))
+                    | (DocumentCleanup.lease_expires_at <= now),
+                )
+                .order_by(DocumentCleanup.next_attempt_at, DocumentCleanup.document_id)
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            )
+            if task is None:
+                return None
+            token = uuid4()
+            task.attempts += 1
+            task.lease_token = token
+            task.lease_expires_at = now + _CLEANUP_LEASE
+            return CleanupLease(task.document_id, token)
+
+    def retry_cleanup(self, lease: CleanupLease) -> None:
+        with self._sessions.begin() as session:
+            task = session.scalar(
+                select(DocumentCleanup)
+                .where(
+                    DocumentCleanup.document_id == lease.document_id,
+                    DocumentCleanup.lease_token == lease.token,
+                )
+                .with_for_update()
+            )
+            if task is None:
+                return
+            now = session.scalar(select(func.clock_timestamp()))
+            attempt = task.attempts
+            delay = min(2 ** min(attempt, 6), 60)
+            task.next_attempt_at = now + timedelta(seconds=delay)
+            task.lease_expires_at = None
+            task.lease_token = None
+        if self._lifecycle is not None:
+            self._lifecycle.original_cleanup_failed(lease.document_id, attempt)
+
+    def complete_cleanup(self, lease: CleanupLease) -> None:
+        with self._sessions.begin() as session:
+            attempt = session.scalar(
+                delete(DocumentCleanup)
+                .where(
+                    DocumentCleanup.document_id == lease.document_id,
+                    DocumentCleanup.lease_token == lease.token,
+                )
+                .returning(DocumentCleanup.attempts)
+            )
+        if attempt is not None and self._lifecycle is not None:
+            self._lifecycle.original_cleanup_completed(lease.document_id, attempt)
 
     def replay(self, document_id: UUID, failure_token: UUID) -> DocumentSummary | None:
         with self._sessions.begin() as session:
