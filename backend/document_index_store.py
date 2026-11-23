@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from document_chunking import CHUNKING_REVISION, DocumentChunk
 from document_index_schema import IndexContract, IndexJob, IndexStatus, StoredChunk
 from document_models import JobMessage
+from document_schema import StoredDocument
 from document_settings import DatabaseSettings
 from ollama_embeddings import EMBEDDING_MODEL, MAX_EMBEDDING_BATCH_SIZE
 
@@ -154,6 +155,15 @@ class IndexStore:
         digest: str,
     ) -> bool:
         with self._sessions.begin() as session:
+            # Chunk inserts take this lock for their foreign key. Take it before
+            # locking the job so a cascading document delete uses the same order.
+            document_id = session.scalar(
+                select(StoredDocument.document_id)
+                .where(StoredDocument.document_id == message.document_id)
+                .with_for_update(read=True, key_share=True)
+            )
+            if document_id is None:
+                return False
             live = _live_job(session, message)
             if live is None:
                 return False

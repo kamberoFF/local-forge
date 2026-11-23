@@ -14,7 +14,9 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from sqlalchemy import JSON, bindparam, create_engine, insert, inspect, select, text
 from sqlalchemy.exc import DBAPIError
 
+from document_chunking import chunk_document
 from document_index_schema import StoredChunk
+from document_index_store import IndexStore
 from document_lifecycle import DocumentLifecycle, LifecycleService
 from document_metrics import DocumentMetrics
 from document_models import (
@@ -24,6 +26,7 @@ from document_models import (
     PdfMetadata,
     ProcessingStatus,
 )
+from document_retrieval import DocumentRetrieval
 from document_schema import StoredDocument
 from document_settings import DatabaseSettings
 from document_store import DocumentStore
@@ -73,6 +76,89 @@ def _extraction(document_id, page_text):
         metadata=PdfMetadata(title="Saved extraction"),
         pages=(ExtractedPage(page_number=1, text=page_text),),
     )
+
+
+def test_delete_cascades_after_migration_and_excludes_the_document_from_search(
+    index_database,
+):
+    engine, config = index_database
+    command.upgrade(config, "0005_extraction_request")
+    settings = DatabaseSettings()
+    store = DocumentStore(settings)
+    index = IndexStore(settings)
+    digest = "7" * 64
+    vector = (1.0,) + (0.0,) * 767
+    lease = timedelta(seconds=30)
+    deleted_id, kept_id, reservation_id = uuid4(), uuid4(), uuid4()
+    for document_id, content in ((deleted_id, "amber evidence"), (kept_id, "quartz")):
+        store.reserve_upload(document_id, "fixture.pdf", 32)
+        store.confirm_upload(document_id)
+        extraction_job = store.reserve_dispatch()
+        assert isinstance(extraction_job, JobMessage)
+        assert store.claim(extraction_job, lease) is not None
+        extracted = _extraction(document_id, content)
+        store.finish(extraction_job, extracted)
+        index_job = index.reserve_dispatch()
+        assert index_job is not None
+        assert index.claim(index_job, lease)
+        assert index.prepare_contract(index_job, digest)
+        assert index.publish(index_job, chunk_document(extracted), [vector], digest)
+    store.reserve_upload(reservation_id, "fixture.pdf", 32)
+
+    command.upgrade(config, "head")
+    retrieval = DocumentRetrieval(settings)
+    assert deleted_id in {
+        chunk.document_id
+        for chunk in retrieval.search_embedded("amber", vector, digest)
+    }
+    with engine.begin() as db:
+        db.exec_driver_sql(
+            "CREATE FUNCTION reject_test_deletion() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN RAISE EXCEPTION 'private database detail'; END $$"
+        )
+        db.exec_driver_sql(
+            "CREATE CONSTRAINT TRIGGER reject_test_deletion AFTER DELETE ON documents "
+            "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_test_deletion()"
+        )
+    with TestClient(app) as client:
+        path = f"/api/documents/{deleted_id}"
+        assert client.get(f"{path}/extraction").headers["Cache-Control"] == "no-store"
+        failed = client.delete(path)
+        assert failed.status_code == 503
+        assert failed.json() == {"detail": "Document services are unavailable."}
+        assert client.get(f"{path}/extraction").status_code == 200
+        with engine.begin() as db:
+            assert (
+                db.exec_driver_sql("SELECT count(*) FROM document_cleanup").scalar_one()
+                == 0
+            )
+            db.exec_driver_sql("DROP TRIGGER reject_test_deletion ON documents")
+        for _ in range(2):
+            accepted = client.delete(path, headers={"Origin": "http://testserver"})
+            assert accepted.status_code == 202
+            assert accepted.headers["Location"] == f"{path}/deletion"
+        assert client.get(path).status_code == 404
+        assert client.get(f"{path}/extraction").status_code == 404
+        assert client.get(f"{path}/pages/1/preview").status_code == 404
+        assert client.get(f"/api/documents/{kept_id}/extraction").status_code == 200
+        assert client.delete(f"/api/documents/{reservation_id}").status_code == 409
+        assert store.confirm_upload(reservation_id).document_id == reservation_id
+
+    assert {
+        chunk.document_id
+        for chunk in retrieval.search_embedded("amber", vector, digest)
+    } == {kept_id}
+    with engine.connect() as db:
+        rows = db.execute(
+            text(
+                "SELECT (SELECT count(*) FROM documents WHERE document_id = :id), "
+                "(SELECT count(*) FROM document_index_jobs WHERE document_id = :id), "
+                "(SELECT count(*) FROM document_chunks WHERE document_id = :id), "
+                "(SELECT count(*) FROM document_cleanup WHERE document_id = :id)"
+            ),
+            {"id": deleted_id},
+        ).one()
+    assert rows == (0, 0, 0, 1)
 
 
 def test_extraction_request_migration_keeps_existing_status_and_sets_start_on_replay(

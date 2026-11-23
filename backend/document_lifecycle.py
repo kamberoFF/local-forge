@@ -79,6 +79,13 @@ class DocumentLifecycle:
             {"document_id": str(document_id), "error_code": "upload_unavailable"},
         )
 
+    def deletion_accepted(self, document_id: UUID) -> None:
+        self._write(
+            "deletion_accepted",
+            datetime.now(UTC),
+            {"document_id": str(document_id)},
+        )
+
     def invalid_job_message(self) -> None:
         self._write(
             "invalid_job_message",
