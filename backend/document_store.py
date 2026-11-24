@@ -385,14 +385,15 @@ class DocumentStore:
         return summary
 
     def get_extraction(
-        self, document_id: UUID
+        self, document_id: UUID, *, confirmed_only: bool = False
     ) -> tuple[ProcessingStatus, ExtractedDocument | None] | None:
+        query = select(StoredDocument.status, StoredDocument.extraction).where(
+            StoredDocument.document_id == document_id
+        )
+        if confirmed_only:
+            query = query.where(CONFIRMED_UPLOAD)
         with self._sessions() as session:
-            row = session.execute(
-                select(StoredDocument.status, StoredDocument.extraction).where(
-                    StoredDocument.document_id == document_id
-                )
-            ).one_or_none()
+            row = session.execute(query).one_or_none()
             if row is None:
                 return None
             status, extraction = row

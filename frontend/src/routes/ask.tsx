@@ -6,15 +6,19 @@ import type { AnswerParagraph } from '../features/documents/answer-api';
 import { DocumentApiError } from '../features/documents/api';
 import { paths } from '../router';
 
+type NumberedCitation = AnswerParagraph['citations'][number] & { number: number };
+type CitedParagraph = { text: string; citations: NumberedCitation[] };
+
 type AnswerState =
   | { kind: 'idle' | 'insufficient' }
   | { kind: 'request-failed'; message: string }
-  | { kind: 'streaming' | 'answered'; paragraphs: AnswerParagraph[] }
-  | { kind: 'incomplete'; paragraphs: AnswerParagraph[]; message: string };
+  | { kind: 'streaming' | 'answered'; paragraphs: CitedParagraph[] }
+  | { kind: 'incomplete'; paragraphs: CitedParagraph[]; message: string };
 
 type AnswerRequest = {
   controller: AbortController;
-  paragraphs: AnswerParagraph[];
+  paragraphs: CitedParagraph[];
+  citationNumbers: Map<string, number>;
 };
 
 const interrupted = 'Answer incomplete. You can ask again.';
@@ -50,7 +54,11 @@ export default function Ask() {
       return;
     }
 
-    const request: AnswerRequest = { controller: new AbortController(), paragraphs: [] };
+    const request: AnswerRequest = {
+      controller: new AbortController(),
+      paragraphs: [],
+      citationNumbers: new Map(),
+    };
     const { signal } = request.controller;
     active = request;
     setAnswer({ kind: 'streaming', paragraphs: [] });
@@ -59,10 +67,17 @@ export default function Ask() {
       for await (const result of askDocuments(question, signal)) {
         if (signal.aborted) return;
         switch (result.type) {
-          case 'paragraph':
-            request.paragraphs = [...request.paragraphs, result];
+          case 'paragraph': {
+            const citations = result.citations.map((citation) => {
+              const number = request.citationNumbers.get(citation.chunkId)
+                ?? request.citationNumbers.size + 1;
+              request.citationNumbers.set(citation.chunkId, number);
+              return { ...citation, number };
+            });
+            request.paragraphs = [...request.paragraphs, { text: result.text, citations }];
             setAnswer({ kind: 'streaming', paragraphs: request.paragraphs });
             break;
+          }
           case 'done':
             setAnswer(result.outcome === 'answered'
               ? { kind: 'answered', paragraphs: request.paragraphs }
@@ -146,12 +161,13 @@ export default function Ask() {
                         {(citation) => (
                           <li class="min-w-0">
                             <a
-                              href={paths.documents(citation.documentId).pages(citation.pageNumber)}
+                              href={`${paths.documents(citation.documentId).pages(citation.pageNumber)}?start=${citation.startOffset}&end=${citation.endOffset}`}
                               target="_blank"
                               rel="noopener"
+                              aria-label={`${citation.filename || 'Uploaded PDF'} · Page ${citation.pageNumber}`}
                               class="inline-block break-words rounded-md bg-sky-50 px-2 py-1 text-sm font-medium text-sky-800 underline"
                             >
-                              {citation.filename || 'Uploaded PDF'} · Page {citation.pageNumber}
+                              [{citation.number}]
                             </a>
                           </li>
                         )}

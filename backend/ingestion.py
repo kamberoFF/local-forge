@@ -33,12 +33,14 @@ from document_models import (
     DocumentPage,
     DocumentSummary,
     ExtractedDocument,
+    ExtractedPage,
     FailedDocumentStatus,
     ReplayRequest,
 )
 from document_preview import (
     PreviewExtractionUnavailable,
     PreviewNotFound,
+    read_document_page_text,
     render_document_page,
 )
 from document_settings import DatabaseSettings, DocumentSettings, IngestionSettings
@@ -104,6 +106,9 @@ def _validate_page_number(value: str) -> str:
     if not value.isascii() or not value.isdecimal():
         raise ValueError("Expected a positive integer page number.")
     return value
+
+
+_PageNumber = Annotated[int, BeforeValidator(_validate_page_number), Path(ge=1)]
 
 
 def _require_same_origin(request: Request) -> None:
@@ -301,6 +306,27 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
         route_class_override=_NoStoreRoute,
     )
 
+    def page_text(document_id: UUID, page_number: _PageNumber) -> ExtractedPage:
+        try:
+            return read_document_page_text(
+                document_id, page_number, store=get_document_store()
+            )
+        except PreviewNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PreviewExtractionUnavailable as exc:
+            raise HTTPException(
+                status_code=409, detail="Extraction is unavailable."
+            ) from exc
+        except (ValidationError, SQLAlchemyError) as exc:
+            raise _service_unavailable(exc) from exc
+
+    router.add_api_route(
+        "/{document_id}/pages/{page_number}/text",
+        page_text,
+        methods=["GET"],
+        route_class_override=_NoStoreRoute,
+    )
+
     @router.get(
         "/{document_id}/pages/{page_number}/preview",
         responses={200: {"content": {"image/png": {}}}},
@@ -308,7 +334,7 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
     )
     def page_preview(
         document_id: UUID,
-        page_number: Annotated[int, BeforeValidator(_validate_page_number), Path(ge=1)],
+        page_number: _PageNumber,
     ) -> Response:
         try:
             png = render_document_page(
