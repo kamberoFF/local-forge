@@ -64,6 +64,17 @@ export function getPagePreviewUrl(page: DocumentPageReference): string {
   return `${documentsPath}/${encodeURIComponent(page.documentId)}/pages/${page.pageNumber}/preview`;
 }
 
+export async function getPageText(page: DocumentPageReference, signal: AbortSignal): Promise<string> {
+  const path = `${documentsPath}/${encodeURIComponent(page.documentId)}/pages/${page.pageNumber}/text`;
+  const value = await request(path, { cache: 'no-store' }, signal);
+  if (
+    typeof value === 'object' && value !== null &&
+    'page_number' in value && value.page_number === page.pageNumber &&
+    'text' in value && typeof value.text === 'string'
+  ) return value.text;
+  throw new Error('The server returned invalid page text.');
+}
+
 function parseSummary(value: unknown): DocumentSummary {
   if (
     typeof value === 'object' &&

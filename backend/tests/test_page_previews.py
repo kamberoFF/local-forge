@@ -18,7 +18,13 @@ from minio import Minio
 from sqlalchemy import create_engine, update
 
 import pdf_preview
-from document_models import DocumentSummary, ProcessingStatus
+from document_models import (
+    DocumentSummary,
+    ExtractedDocument,
+    ExtractedPage,
+    PdfMetadata,
+    ProcessingStatus,
+)
 from document_schema import StoredDocument
 from document_settings import IngestionSettings
 from document_storage import DocumentStorageError
@@ -86,6 +92,53 @@ def test_preview_rejects_an_invalid_document_id():
     with TestClient(app) as client:
         response = client.get("/api/documents/invalid/pages/1/preview")
     assert response.status_code == 422
+
+
+def test_page_text_returns_exact_saved_text_and_rejects_unavailable_pages(monkeypatch):
+    document_id = uuid4()
+    pending_id = uuid4()
+    text = "😀 before\n<img src=x onerror=alert(1)>\n  trailing  \n"
+    extraction = ExtractedDocument(
+        document_id=document_id,
+        filename="sample.pdf",
+        byte_size=100,
+        metadata=PdfMetadata(),
+        pages=(
+            ExtractedPage(page_number=1, text=""),
+            ExtractedPage(page_number=2, text=text),
+        ),
+    )
+    saved = {
+        document_id: (ProcessingStatus.COMPLETED, extraction),
+        pending_id: (ProcessingStatus.PENDING, None),
+    }
+
+    def get_extraction(requested_id, *, confirmed_only):
+        assert confirmed_only
+        return saved.get(requested_id)
+
+    monkeypatch.setattr(
+        "ingestion.get_document_store",
+        lambda: SimpleNamespace(get_extraction=get_extraction),
+    )
+    with TestClient(app) as client:
+        response = client.get(f"/api/documents/{document_id}/pages/2/text")
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "application/json"
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json() == {"page_number": 2, "text": text}
+
+        for source, page, status in [
+            (document_id, 3, 404),
+            (uuid4(), 1, 404),
+            (pending_id, 1, 409),
+            (document_id, 0, 422),
+            (document_id, "1.0", 422),
+            ("invalid", 1, 422),
+        ]:
+            response = client.get(f"/api/documents/{source}/pages/{page}/text")
+            assert response.status_code == status
+            assert response.headers["cache-control"] == "no-store"
 
 
 @pytest.mark.parametrize("fault", ["missing", "corrupt", "oversized geometry"])
@@ -264,6 +317,10 @@ def test_preview_uses_saved_confirmation_and_extraction(preview_services, origin
         unconfirmed = client.get(f"/api/documents/{unconfirmed_id}/pages/1/preview")
         assert unknown.status_code == unconfirmed.status_code == 404
         assert unknown.json() == unconfirmed.json()
+        assert (
+            client.get(f"/api/documents/{unconfirmed_id}/pages/1/text").status_code
+            == 404
+        )
 
         uploaded = client.post(
             "/api/documents", files={"file": ("uploaded.pdf", original)}
@@ -272,11 +329,13 @@ def test_preview_uses_saved_confirmation_and_extraction(preview_services, origin
         document_id = uploaded.json()["document_id"]
         pages = f"/api/documents/{document_id}/pages"
         assert client.get(f"{pages}/1/preview").status_code == 409
+        assert client.get(f"{pages}/1/text").status_code == 409
 
         job = store.reserve_dispatch()
         assert str(job.document_id) == document_id
         assert store.claim(job, timedelta(seconds=30)) is not None
         assert client.get(f"{pages}/1/preview").status_code == 409
+        assert client.get(f"{pages}/1/text").status_code == 409
         extraction = extract_pdf(
             original,
             document_id=job.document_id,
@@ -289,6 +348,10 @@ def test_preview_uses_saved_confirmation_and_extraction(preview_services, origin
         assert preview.status_code == 200
         raster = pymupdf.Pixmap(preview.content)
         assert raster.pixel(raster.width // 2, raster.height // 2) == (0, 0, 255)
+        page_text = client.get(f"{pages}/2/text")
+        assert page_text.status_code == 200
+        assert page_text.headers["cache-control"] == "no-store"
+        assert page_text.json() == {"page_number": 2, "text": ""}
 
         # Before upload timestamps were recorded, confirmed rows had a NULL value.
         with engine.begin() as connection:
@@ -298,9 +361,18 @@ def test_preview_uses_saved_confirmation_and_extraction(preview_services, origin
                 .values(uploaded_at=None)
             )
         assert client.get(f"{pages}/1/preview").status_code == 200
+        assert client.get(f"{pages}/1/text").status_code == 200
 
         minio.remove_object(bucket, f"{document_id}.pdf")
         assert client.get(f"{pages}/4/preview").status_code == 404
+        assert client.get(f"{pages}/4/text").status_code == 404
         missing = client.get(f"{pages}/1/preview")
         assert missing.status_code == 503
         assert missing.json() == {"detail": "Document services are unavailable."}
+        assert client.get(f"{pages}/1/text").status_code == 200
+
+        assert client.delete(f"/api/documents/{document_id}").status_code == 202
+        deleted = client.get(f"{pages}/2/text")
+        assert deleted.status_code == 404
+        assert deleted.headers["cache-control"] == "no-store"
+        assert deleted.json() == {"detail": "Document not found."}

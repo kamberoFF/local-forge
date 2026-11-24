@@ -16,9 +16,26 @@ const citation = {
 const paragraph = {
   type: 'paragraph',
   text: 'The café opens at nine. <a href="https://example.test">Link</a>',
-  citations: [citation, { ...citation, filename: null, page_number: 3 }],
+  citations: [citation],
+};
+const nextParagraph = {
+  type: 'paragraph',
+  text: 'The library opens at ten.',
+  citations: [
+    { ...citation, chunk_id: '6fda5c60-f81f-403d-aebf-da166e465281', filename: null, page_number: 3 },
+    { ...citation, href: 'https://example.test/forged' },
+  ],
 };
 const answered = { type: 'done', outcome: 'answered' };
+const sourcePath = `/documents/${documentId}/pages/2`;
+const pageTextPath = `/api${sourcePath}/text`;
+const sourceText = '😀 head\n<b>evidence</b>\n  after  \n';
+
+function stubPageText() {
+  return stubApi((path) => path === pageTextPath
+    ? Response.json({ page_number: 2, text: sourceText })
+    : Response.json({}, { status: 404 }));
+}
 
 function answerStream() {
   const stream = new TransformStream<Uint8Array, Uint8Array>();
@@ -84,10 +101,21 @@ test('renders each complete cited paragraph during streaming and keeps labels in
 
       expect(await view.findByText(paragraph.text)).toBeInTheDocument();
       const link = view.getByRole('link', { name: `${citation.filename} · Page 2` });
-      expect(link).toHaveAttribute('href', `/documents/${documentId}/pages/2`);
+      expect(link).toHaveTextContent('[1]');
+      expect(link).toHaveAttribute('href', `/documents/${documentId}/pages/2?start=0&end=40`);
       expect(link).toHaveAttribute('target', '_blank');
-      expect(view.getByRole('link', { name: 'Uploaded PDF · Page 3' }))
-        .toHaveAttribute('href', `/documents/${documentId}/pages/3`);
+      await stream.write(nextParagraph);
+      expect(await view.findByText(nextParagraph.text)).toBeInTheDocument();
+      const newSource = view.getByRole('link', { name: 'Uploaded PDF · Page 3' });
+      expect(newSource).toHaveTextContent('[2]');
+      expect(newSource).toHaveAttribute('href', `/documents/${documentId}/pages/3?start=0&end=40`);
+      expect(newSource).toHaveAttribute('target', '_blank');
+      const repeatedLinks = view.getAllByRole('link', { name: `${citation.filename} · Page 2` });
+      expect(repeatedLinks).toHaveLength(2);
+      for (const repeatedLink of repeatedLinks) {
+        expect(repeatedLink).toHaveTextContent('[1]');
+        expect(repeatedLink).toHaveAttribute('href', `/documents/${documentId}/pages/2?start=0&end=40`);
+      }
       expect(view.queryByRole('link', { name: 'Link' })).toBeNull();
       expect(view.queryByRole('img')).toBeNull();
       expect(view.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
@@ -117,13 +145,15 @@ test('cancels the request, marks the existing answer incomplete, and ignores lat
   expect(fetchDocument.mock.calls[0]?.[1].signal?.aborted).toBe(true);
   expect(await view.findByRole('alert')).toHaveTextContent('Answer incomplete. Request canceled.');
   expect(view.getByText(paragraph.text)).toBeInTheDocument();
+  expect(view.getByRole('link', { name: `${citation.filename} · Page 2` })).toHaveTextContent('[1]');
 
   await ask(view, 'Second question');
-  await second.write({ ...paragraph, text: 'A fresh answer.' });
+  await second.write({ ...nextParagraph, text: 'A fresh answer.' });
   await first.write({ ...paragraph, text: 'A late paragraph.' });
   await second.write(answered);
   await view.findByText('Answer complete.');
   expect(view.getByText('A fresh answer.')).toBeInTheDocument();
+  expect(view.getByRole('link', { name: 'Uploaded PDF · Page 3' })).toHaveTextContent('[1]');
   expect(view.queryByText(paragraph.text)).toBeNull();
   expect(view.queryByText('A late paragraph.')).toBeNull();
   expect(view.queryByRole('alert')).toBeNull();
@@ -148,8 +178,8 @@ test('aborts a pending request when leaving the ask route', async () => {
 });
 
 test('opens the original page route directly on each load and reports an unavailable image', async () => {
-  const path = `/documents/${documentId}/pages/2`;
-  const view = renderApp(path);
+  stubPageText();
+  const view = renderApp(sourcePath);
   expect(await view.findByRole('heading', { name: 'Page 2' })).toBeInTheDocument();
   const image = view.getByRole('img', { name: 'Original PDF page 2' });
   expect(image).toHaveAttribute('src', `/api/documents/${documentId}/pages/2/preview`);
@@ -157,11 +187,53 @@ test('opens the original page route directly on each load and reports an unavail
   expect(view.queryByRole('alert')).toBeNull();
 
   view.unmount();
-  const reloaded = renderApp(path);
+  const reloaded = renderApp(sourcePath);
   expect(await reloaded.findByRole('heading', { name: 'Page 2' })).toBeInTheDocument();
   fireEvent.error(reloaded.getByRole('img', { name: 'Original PDF page 2' }));
   expect(await reloaded.findByRole('alert')).toHaveTextContent('Page preview unavailable.');
   expect(reloaded.getByRole('heading', { name: 'Page 2' })).toBeInTheDocument();
+});
+
+test('scrolls the exact saved passage into view on opening and reloading its link', async () => {
+  const fetchDocument = stubPageText();
+  const scrollIntoView = vi.fn();
+  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { value: scrollIntoView, configurable: true });
+  try {
+    const path = `${sourcePath}?start=7&end=22`;
+    const { artifact } = await captureArtifact(async () => {
+      for (let i = 0; i < 2; i++) {
+        const view = renderApp(path);
+        const mark = await view.findByText('<b>evidence</b>', { selector: 'mark', exact: true });
+        expect(mark.parentElement?.textContent).toBe(sourceText);
+        expect(view.container.querySelector('b')).toBeNull();
+        expect(view.getByRole('img', { name: 'Original PDF page 2' }))
+          .toHaveAttribute('src', `/api${sourcePath}/preview`);
+        await waitFor(() => expect(scrollIntoView.mock.contexts).toContain(mark));
+        view.unmount();
+      }
+    }, { scenario: 'highlighted-page-text' });
+    expect(fetchDocument).toHaveBeenCalledTimes(2);
+    expect(scrollIntoView).toHaveBeenCalledTimes(2);
+    expectNoDiagnostics(artifact);
+  } finally {
+    Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+  }
+});
+
+test.each(['', '?start=7', '?start=7&end=99', '?start=7&end=7', '?start=-1&end=22',
+  '?start=7.0&end=22', '?start=7&start=4&end=22'])('leaves page text readable with an absent or invalid range (%s)', async (query) => {
+  stubPageText();
+  const view = renderApp(`${sourcePath}${query}`);
+  const content = await view.findByText(/^😀 head/, { selector: 'pre' });
+  expect(content.textContent).toBe(sourceText);
+  expect(view.container.querySelector('mark')).toBeNull();
+});
+
+test('reports a deleted source as unavailable', async () => {
+  stubApi(() => Response.json({ detail: 'Document not found.' }, { status: 404 }));
+  const view = renderApp(`${sourcePath}?start=7&end=22`);
+  expect(await view.findByRole('alert')).toHaveTextContent('Source unavailable.');
+  expect(view.container.querySelector('mark')).toBeNull();
 });
 
 test('shows an initial request failure and then a distinct insufficient-evidence result', async () => {
@@ -205,6 +277,8 @@ test.each([
   { ...citation, document_id: `${documentId}/../other` },
   { ...citation, page_number: 0 },
   { ...citation, page_number: '2/../1' },
+  { ...citation, start_offset: -1 },
+  { ...citation, end_offset: '40&start=1' },
 ])('rejects a whole paragraph with invalid citation coordinates (%j)', async (forged) => {
   const stream = answerStream();
   stubApi(() => stream.response);
