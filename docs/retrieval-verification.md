@@ -66,6 +66,21 @@ uv run --locked python -m verification.summarize_retrieval "$retrievalOutput/sam
 
 The fixture pairs four nonblank source pages with 9,996 distractor pages. The generator rotates through 21 subjects and 12 actions in 50 numbered field journals. The archive handbook has a blank page between the identifier and Bulgarian passage. The Terrapin guide has the hatchling passage and an instruction-like passage that names an external URL. [Fixture generator and question strings](../backend/verification/retrieval_fixture.py)
 
+## Measure citation ranges
+
+Run both workers to add the five citation pages to the 10,000-chunk benchmark corpus. If you stopped them after publishing the benchmark, restart them before uploading the supplemental fixture. From `backend/`, run both commands against the same isolated stack.
+
+```powershell
+uv run --locked --env-file ../retrieval.env python -m verification.citation_fixture "$retrievalOutput/manifest.json" "$retrievalOutput/citation-manifest.json"
+uv run --locked --env-file ../retrieval.env python -m verification.measure_citations "$retrievalOutput/citation-manifest.json" "$retrievalOutput/citation-ranges.jsonl"
+```
+
+The fixture adds one PDF with five answerable questions and one unanswerable question. Each answerable page has same-page distractors. The questionnaire includes an exact identifier, a paraphrase, repeated wording, Bulgarian, and a physically wrapped sentence after an astral character. The measurement checks the exact saved page text against the authored fixture before scoring. [Citation fixture and questions](../backend/verification/citation_fixture.py)
+
+Final retrieval ranks come from a separate call to the retrieval service that handles Ask requests. A retrieval hit or streamed citation hit requires the original chunk range to contain the expected interval on the expected page. A highlight coverage hit requires the displayed range to contain that interval. An exact highlight hit requires identical bounds. Full-chunk fallbacks count every distinct citation that displays its whole chunk. A highlight on the expected page that misses any of the expected interval counts as a wrong line.
+
+The whole-chunk baseline used `ee38f99` on 2026-11-24 with 53 PDFs and 10,005 revision-1 chunks. All five answerable prompts returned the expected range at rank one and cited it. All five highlights covered it with a full-chunk fallback, with zero exact matches and zero wrong lines. The unanswerable question returned `insufficient_evidence` without a paragraph or citation. The raw baseline includes the pinned model digests, fixture hash, expected intervals, final ranks, and streamed citations. [Whole-chunk baseline samples](retrieval-baseline/citation-whole-chunk.jsonl)
+
 ## Check the browser workflow
 
 From `frontend/`, install the locked dependencies and start Vite with the dedicated API as its proxy target.

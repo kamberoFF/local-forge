@@ -1,6 +1,7 @@
 import argparse
 import json
 import time
+from collections.abc import Iterable
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
@@ -125,25 +126,23 @@ def expected_uploads(benchmark: bool):
         yield f"Field journal {offset // 200 + 1:02d}.pdf", pages
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("manifest", type=Path)
-    parser.add_argument("--api", default="http://127.0.0.1:18084")
-    parser.add_argument("--benchmark", action="store_true")
-    args = parser.parse_args()
-    args.manifest.parent.mkdir(parents=True, exist_ok=True)
-    records = (
-        json.loads(args.manifest.read_text(encoding="utf-8"))
-        if args.manifest.exists()
-        else {}
-    )
-    # The functional corpus has a short journal. The benchmark corpus expands it
-    # to retain exactly 10,000 emitted chunks. Use separate empty deployments.
+def publish_fixtures(
+    manifest: Path,
+    api_origin: str,
+    uploads: Iterable[tuple[str, bytes, int]],
+    base_manifest: Path | None = None,
+) -> None:
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    records = {}
+    if base_manifest is not None:
+        records.update(json.loads(base_manifest.read_text(encoding="utf-8")))
+    if manifest.exists():
+        records.update(json.loads(manifest.read_text(encoding="utf-8")))
+
     engine = create_engine(DatabaseSettings().database_url, hide_parameters=True)
     try:
-        with httpx.Client(base_url=args.api, timeout=30) as api:
-            for filename, pages in expected_uploads(args.benchmark):
-                data = pdf_bytes(pages)
+        with httpx.Client(base_url=api_origin, timeout=30) as api:
+            for filename, data, chunks in uploads:
                 digest = sha256(data).hexdigest()
                 if filename in records:
                     assert records[filename]["sha256"] == digest, filename
@@ -156,9 +155,9 @@ def main():
                 records[filename] = {
                     "id": response.json()["document_id"],
                     "sha256": digest,
-                    "chunks": sum(bool(page) for page in pages),
+                    "chunks": chunks,
                 }
-                args.manifest.write_text(
+                manifest.write_text(
                     json.dumps(records, indent=2) + "\n", encoding="utf-8"
                 )
         expected = {UUID(row["id"]): row["chunks"] for row in records.values()}
@@ -197,6 +196,20 @@ def main():
         raise SystemExit("Fixture indexing did not complete within 20 minutes")
     finally:
         engine.dispose()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("--api", default="http://127.0.0.1:18084")
+    parser.add_argument("--benchmark", action="store_true")
+    args = parser.parse_args()
+    # Use separate empty deployments for the functional and benchmark corpora.
+    uploads = (
+        (filename, pdf_bytes(pages), sum(bool(page) for page in pages))
+        for filename, pages in expected_uploads(args.benchmark)
+    )
+    publish_fixtures(args.manifest, args.api, uploads)
 
 
 if __name__ == "__main__":
