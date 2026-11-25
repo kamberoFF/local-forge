@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -30,7 +31,8 @@ from document_chunking import chunk_document
 from document_index_store import IndexStore
 from document_index_worker import WORK_QUEUE
 from document_models import ExtractedDocument, JobMessage
-from document_settings import WorkerSettings
+from document_retrieval import DocumentRetrieval
+from document_settings import DatabaseSettings, WorkerSettings
 from ingestion import get_document_storage, get_document_store
 from main import app
 from ollama_embeddings import (
@@ -39,6 +41,7 @@ from ollama_embeddings import (
     OllamaEmbeddings,
     OllamaEmbeddingSettings,
 )
+from verification.measure_citations import _measure_case
 
 pytestmark = pytest.mark.skipif(
     os.getenv("DOCUMENTS_RUN_INDEX_END_TO_END") != "1",
@@ -101,7 +104,13 @@ def _run(*args: str, cwd: Path = BACKEND, timeout: float = 30) -> str:
 
 
 @contextmanager
-def _worker(tmp_path: Path, module: str, *, cwd: Path = BACKEND):
+def _worker(
+    tmp_path: Path,
+    module: str,
+    *args: str,
+    cwd: Path = BACKEND,
+    ready: str = "Listening for",
+):
     log_path = tmp_path / f"{module}-{uuid4().hex}.log"
     executable, env = sys.executable, None
     if sys.platform == "win32":
@@ -115,7 +124,7 @@ def _worker(tmp_path: Path, module: str, *, cwd: Path = BACKEND):
         }
     with log_path.open("wb") as log:
         process = subprocess.Popen(
-            [executable, "-W", "error::DeprecationWarning", "-m", module],
+            [executable, "-W", "error::DeprecationWarning", "-m", module, *args],
             cwd=cwd,
             env=env,
             stdout=log,
@@ -124,9 +133,7 @@ def _worker(tmp_path: Path, module: str, *, cwd: Path = BACKEND):
 
         def listening() -> bool | None:
             assert process.poll() is None, f"{module} exited during startup"
-            if "Listening for" in log_path.read_text(
-                encoding="utf-8", errors="replace"
-            ):
+            if ready in log_path.read_text(encoding="utf-8", errors="replace"):
                 return True
             return None
 
@@ -186,7 +193,7 @@ def _migrate(revision: str) -> None:
     command.upgrade(Config(BACKEND / "alembic.ini"), revision)
 
 
-def _upload(client: TestClient, pdf: bytes) -> str:
+def _upload(client: httpx.Client, pdf: bytes) -> str:
     response = client.post("/api/documents", files={"file": ("ledger.pdf", pdf)})
     assert response.status_code == 202, response.text
     summary = response.json()
@@ -197,7 +204,12 @@ def _upload(client: TestClient, pdf: bytes) -> str:
     return location
 
 
-def _extraction(client: TestClient, location: str, pages: int) -> ExtractedDocument:
+def _extraction(
+    client: httpx.Client,
+    location: str,
+    pages: int,
+    first_page_contains: str = "Отчет за тримесечието | 季度报告",
+) -> ExtractedDocument:
     def completed() -> bool | None:
         response = client.get(location)
         assert response.status_code == 200, response.text
@@ -215,7 +227,7 @@ def _extraction(client: TestClient, location: str, pages: int) -> ExtractedDocum
     source = ExtractedDocument.model_validate_json(response.content)
     assert str(source.document_id) == location.rsplit("/", 1)[1]
     assert source.page_count == pages
-    assert "Отчет за тримесечието | 季度报告" in source.pages[0].text
+    assert first_page_contains in source.pages[0].text
     if pages > 1:
         assert source.pages[1].text == ""
     return source
@@ -260,7 +272,7 @@ def _check_chunks(engine: Engine, source: ExtractedDocument, attempts: int = 1):
     assert job.chunk_count == len(rows) == FIXTURE_CHUNKS[source.page_count]
     assert job.embedding_model == EMBEDDING_MODEL
     assert job.embedding_digest == OllamaEmbeddingSettings().expected_digest
-    assert job.chunking_revision == 1
+    assert job.chunking_revision == 2
     assert len({chunk.chunk_id for chunk in rows}) == len(rows)
     for page in source.pages:
         end = 0
@@ -271,12 +283,15 @@ def _check_chunks(engine: Engine, source: ExtractedDocument, attempts: int = 1):
             end = chunk.end_offset
             assert chunk.chunk_text == page.text[start:end].replace("\x00", "\ufffd")
             assert 0 < len(chunk.chunk_text.encode("utf-8")) <= 768
+            assert chunk.chunk_text == chunk.chunk_text.strip()
             assert chunk.chunk_id == uuid5(
                 CHUNK_NAMESPACE,
-                f"1:{source.document_id}:{page.page_number}:{start}:{end}",
+                f"2:{source.document_id}:{page.page_number}:{start}:{end}",
             )
             consumed.append(chunk.chunk_text)
-        assert "".join("".join(consumed).split()) == "".join(page.text.split())
+        assert "".join("".join(consumed).split()) == "".join(page.text.split()).replace(
+            "\x00", "\ufffd"
+        )
         if not page.text:
             assert consumed == []
     return rows
@@ -334,10 +349,28 @@ def test_upload_upgrade_and_search(stack, tmp_path):
     legacy = Path(os.environ["INDEX_VERIFICATION_LEGACY_BACKEND"]).resolve()
     assert legacy != BACKEND and (legacy / "document_worker.py").is_file()
     _migrate("0003_document_collection")
-    with _worker(tmp_path, "document_worker", cwd=legacy):
-        existing_url = _upload(client, _pdf(1, "legacyprobe"))
-        before = _extraction(client, existing_url, 1)
-        before_json = client.get(f"{existing_url}/extraction").json()
+    with (
+        _worker(tmp_path, "document_worker", cwd=legacy),
+        _worker(
+            tmp_path,
+            "uvicorn",
+            "main:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            cwd=legacy,
+            ready="Uvicorn running on",
+        ) as (_, api_log),
+    ):
+        address = re.search(
+            r"http://127\.0\.0\.1:\d+", api_log.read_text(encoding="utf-8")
+        )
+        assert address is not None
+        with httpx.Client(base_url=address[0], trust_env=False) as legacy_api:
+            existing_url = _upload(legacy_api, _pdf(1, "legacyprobe"))
+            before = _extraction(legacy_api, existing_url, 1)
+            before_json = legacy_api.get(f"{existing_url}/extraction").json()
 
     with engine.begin() as connection:
         connection.execute(
@@ -358,6 +391,125 @@ def test_upload_upgrade_and_search(stack, tmp_path):
         rows = _check_chunks(engine, new)
         assert "searchprobe" in rows[0].chunk_text
         _check_search(engine, rows[0], "searchprobe")
+
+
+_VALVE_PASSAGE = (
+    "The service interval for the FL-9084 sampling valve is exactly forty-seven days."
+)
+_CABINET_PASSAGE = "Архивният шкаф за сини печати има пет отделения."
+_DEPOT_RECORDS = (
+    "The intake ledger tracks instruments returned from the municipal maintenance depot.",
+    "Depot clerks enter a received date, a bay number, and the initials of the inspector.",
+    "Damaged transit containers are photographed with the camera in the receiving office.",
+    "A weekly review reconciles completed forms with the depot's paper inventory journal.",
+    "Unclaimed transit containers are moved to the lockable shelf beside the west door.",
+    "Inspection worksheets remain on the receiving desk until the morning review is done.",
+    "Paper labels are supplied in numbered envelopes from the general tools cabinet.",
+    "The workshop office keeps the spare keys beside the municipal equipment register.",
+)
+
+
+def _boundary_pdf() -> bytes:
+    paragraphs = (
+        (
+            (*_DEPOT_RECORDS, "The annual review lists replacement kits separately."),
+            (
+                _VALVE_PASSAGE,
+                "The inspection interval for the FL-9082 valve is exactly eighteen days.",
+                "1. Check the gasket for chips and replace cracked seals.",
+                "2. Enter the meter reading in the inspection journal.",
+            ),
+        ),
+        ((), ()),
+        ((_CABINET_PASSAGE,), (*_DEPOT_RECORDS, *_DEPOT_RECORDS[:5])),
+    )
+    font = pymupdf.Font(fontname="cjk")
+    with pymupdf.open() as pdf:
+        for before, after in paragraphs:
+            page = pdf.new_page(width=700)
+            if not before:
+                continue
+            page.insert_font(fontname="fixture", fontbuffer=font.buffer)
+            for row, line in enumerate((*before, *after)):
+                page.insert_text(
+                    (48, 56 + row * 16 + 32 * (row >= len(before))),
+                    line,
+                    fontsize=10,
+                    fontname="fixture",
+                )
+        pdf.subset_fonts()
+        return pdf.tobytes(garbage=4, deflate=True, no_new_id=True)
+
+
+def test_boundary_pdf_indexing_and_ask(stack, tmp_path):
+    engine, client, _ = stack
+    _migrate("head")
+    baseline = os.getenv("INDEX_VERIFICATION_REVISION_ONE_BACKEND")
+    worker_backend = Path(baseline).resolve() if baseline else BACKEND
+    revision = 1 if baseline else 2
+    pdf = _boundary_pdf()
+    with (
+        _worker(tmp_path, "document_worker"),
+        _worker(tmp_path, "document_index_worker", cwd=worker_backend),
+    ):
+        url = _upload(client, pdf)
+        source = _extraction(client, url, 3, first_page_contains=_VALVE_PASSAGE)
+        job = _wait_for_index(engine, source.document_id)
+
+    assert job.chunking_revision == revision
+    rows = _chunk_rows(engine, source.document_id)
+    assert len(rows) == job.chunk_count
+    ranges = [(row.page_number, row.start_offset, row.end_offset) for row in rows]
+    if revision == 2:
+        assert ranges == [
+            (1, 0, 721),
+            (1, 725, 988),
+            (3, 0, 48),
+            (3, 52, 804),
+            (3, 805, 1142),
+        ]
+    print(
+        json.dumps(
+            {
+                "revision": revision,
+                "pdf_sha256": sha256(pdf).hexdigest(),
+                "page_sha256": [
+                    sha256(page.text.encode("utf-8")).hexdigest()
+                    for page in source.pages
+                ],
+                "chunk_ranges": ranges,
+            }
+        )
+    )
+    retrieval = DocumentRetrieval(DatabaseSettings())
+    for key, question, passage, page_number in (
+        (
+            "valve",
+            "What is the service interval for the FL-9084 sampling valve?",
+            _VALVE_PASSAGE,
+            1,
+        ),
+        (
+            "cabinet",
+            "Колко отделения има архивният шкаф за сини печати?",
+            _CABINET_PASSAGE,
+            3,
+        ),
+    ):
+        page = source.pages[page_number - 1]
+        start = page.text.index(passage)
+        expected = {
+            "document_id": str(source.document_id),
+            "page_number": page_number,
+            "start": start,
+            "end": start + len(passage),
+        }
+        result = _measure_case(client, retrieval, question, expected)
+        print(json.dumps({"revision": revision, "question": key, **result}))
+        if revision == 2:
+            assert result["final_hit_ranks"]
+            assert result["outcome"] == "answered"
+            assert result["highlight_coverage_hits"] >= 1
 
 
 async def _publish(settings: WorkerSettings, *messages: bytes) -> None:

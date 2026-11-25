@@ -153,7 +153,7 @@ def test_worker_indexes_saved_source_and_records_model(
         assert job.chunk_count == 1
         assert job.embedding_model == EMBEDDING_MODEL
         assert job.embedding_digest == "a" * 64
-        assert job.chunking_revision == 1
+        assert job.chunking_revision == 2
         assert [
             (chunk.page_number, chunk.start_offset, chunk.end_offset, chunk.chunk_text)
             for chunk in chunks

@@ -28,9 +28,9 @@ def test_repeated_passages_keep_distinct_stable_source_coordinates():
     restored = ExtractedDocument.model_validate_json(document.model_dump_json())
     assert chunks == chunk_document(restored)
     assert [(chunk.page_number, chunk.start, chunk.end) for chunk in chunks] == [
-        (1, 0, 768),
-        (1, 768, 1536),
-        (3, 0, 768),
+        (1, 0, 767),
+        (1, 768, 1535),
+        (3, 0, 767),
     ]
     assert len({chunk.chunk_id for chunk in chunks}) == 3
     assert all(chunk.chunk_id.version == 5 for chunk in chunks)
@@ -43,20 +43,22 @@ def test_repeated_passages_keep_distinct_stable_source_coordinates():
 @pytest.mark.parametrize(
     ("page_text", "coordinates"),
     [
-        ("é" * 200 + "\u2003" + "界" * 130, [(0, 201), (201, 331)]),
-        ("x" * 382 + " " + "x" * 382 + "😀", [(0, 383), (383, 766)]),
-        ("a" * 100 + " " + "😀" * 200, [(0, 267), (267, 301)]),
-        ("word " * 150 + "z" * 30, [(0, 750), (750, 780)]),
+        ("é" * 200 + "\u2003" + "界" * 130, [(0, 200), (201, 331)]),
+        ("x" * 382 + " " + "x" * 382 + "😀", [(0, 382), (383, 766)]),
+        ("a" * 100 + " " + "😀" * 200, [(0, 100), (101, 293), (293, 301)]),
+        ("word " * 150 + "z" * 30, [(0, 749), (750, 780)]),
         ("x" * 766 + "\x00界", [(0, 766), (766, 768)]),
-        ("\u2003" * 256 + " x", [(256, 258)]),
+        ("\u2003" * 256 + " x\t\n", [(257, 258)]),
+        ("x" * 768 + " y", [(0, 768), (769, 770)]),
     ],
     ids=[
-        "unicode-whitespace-in-latter-half-by-bytes",
-        "midpoint-of-fitting-code-points",
-        "hard-split-at-complete-code-point",
+        "unicode-whitespace",
+        "trim-boundary-space",
+        "early-word-break-before-overlong-token",
         "last-whitespace-before-limit",
         "nul-replacement-counts-toward-limit",
-        "skip-whitespace-window",
+        "skip-leading-and-trailing-whitespace",
+        "word-ends-at-byte-cap",
     ],
 )
 def test_chunk_windows_fit_utf8_limit_and_resolve_to_source(
@@ -71,6 +73,32 @@ def test_chunk_windows_fit_utf8_limit_and_resolve_to_source(
             "\x00", "\ufffd"
         )
         assert len(chunk.text.encode("utf-8")) <= 768
+        assert chunk.text == chunk.text.strip()
+    assert "".join(c for chunk in chunks for c in chunk.text if not c.isspace()) == (
+        "".join(c for c in page_text if not c.isspace()).replace("\x00", "\ufffd")
+    )
+
+
+@pytest.mark.parametrize(
+    ("preferred", "remainder"),
+    [
+        ("First paragraph.\r\n \r\nLatest paragraph.", "\n\nA line\nA sentence. "),
+        ("First line\nLast line", "\nA sentence. "),
+        ("Summary", "\n1. First item. "),
+        ("A sentence. Another sentence ends here!”", " More words "),
+        ("An early whole word", " "),
+        ("1. Introduce the first item", " "),
+    ],
+    ids=["paragraph", "line", "list", "sentence", "word", "list-marker"],
+)
+def test_highest_priority_boundary_wins_over_a_later_boundary(
+    preferred: str, remainder: str
+):
+    chunks = chunk_document(extraction(f"\u2003{preferred}{remainder}{'x' * 760}"))
+
+    assert chunks[0].text == preferred
+    assert chunks[0].start == 1
+    assert chunks[0].end == 1 + len(preferred)
 
 
 def test_textless_documents_have_no_chunks():
