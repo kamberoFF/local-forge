@@ -41,6 +41,8 @@ export type DocumentPageReference = {
   pageNumber: number;
 };
 
+export type PageRange = { start: number; end: number };
+
 export function parseDocumentPage(
   documentId: unknown,
   pageNumber: unknown,
@@ -62,6 +64,20 @@ export function getExtractionUrl(id: string): string {
 
 export function getPagePreviewUrl(page: DocumentPageReference): string {
   return `${documentsPath}/${encodeURIComponent(page.documentId)}/pages/${page.pageNumber}/preview`;
+}
+
+export async function getRangedPagePreview(
+  page: DocumentPageReference,
+  range: PageRange,
+  signal: AbortSignal,
+) {
+  const url = `${getPagePreviewUrl(page)}?start=${range.start}&end=${range.end}`;
+  const response = await fetch(url, { cache: 'no-store', signal });
+  if (!response.ok || response.headers.get('Content-Type') !== 'image/png') {
+    throw new Error('Page preview unavailable.');
+  }
+  const status = response.headers.get('X-PDF-Highlight');
+  return { png: await response.blob(), highlightUnavailable: status === 'unavailable' };
 }
 
 export async function getPageText(page: DocumentPageReference, signal: AbortSignal): Promise<string> {

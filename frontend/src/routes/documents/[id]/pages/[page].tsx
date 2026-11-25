@@ -3,10 +3,8 @@ import { useLocation } from '@solidjs/router';
 import type { RouteProps } from '@solidjs/router';
 import { createEffect, createMemo, createSignal, onSettled, Show } from 'solid-js';
 
-import { DocumentApiError, getPagePreviewUrl, getPageText, parseDocumentPage } from '../../../../features/documents/api';
-import type { DocumentPageReference } from '../../../../features/documents/api';
-
-type PageRange = { start: number; end: number };
+import { DocumentApiError, getPagePreviewUrl, getPageText, getRangedPagePreview, parseDocumentPage } from '../../../../features/documents/api';
+import type { DocumentPageReference, PageRange } from '../../../../features/documents/api';
 
 function parseRange(search: string): PageRange | undefined {
   const query = new URLSearchParams(search);
@@ -42,21 +40,70 @@ function PassageMark(props: { text: string }) {
   return <mark ref={mark} class="bg-amber-200 text-slate-950">{props.text}</mark>;
 }
 
-function PreviewImage(props: { page: DocumentPageReference }) {
+function PreviewImage(props: { pageNumber: number; src: string; showFailure: boolean }) {
   const [status, setStatus] = createSignal<'loading' | 'ready' | 'unavailable'>('loading');
   return (
     <>
       <Show when={status() === 'loading'}>
         <p role="status" class="mt-4 text-sm text-slate-600">Loading page preview…</p>
       </Show>
-      <Show when={status() !== 'unavailable'} fallback={<Unavailable />}>
+      <Show when={status() !== 'unavailable'}>
         <img
           class="mx-auto mt-6 h-auto max-w-full rounded-md border border-slate-200 bg-white shadow-sm"
-          src={getPagePreviewUrl(props.page)}
-          alt={`Original PDF page ${props.page.pageNumber}`}
+          src={props.src}
+          alt={`Original PDF page ${props.pageNumber}`}
           onLoad={() => setStatus('ready')}
           onError={() => setStatus('unavailable')}
         />
+      </Show>
+      <Show when={status() === 'unavailable' && props.showFailure}>
+        <Unavailable />
+      </Show>
+    </>
+  );
+}
+
+type RangedPreviewState =
+  | { kind: 'loading' | 'unavailable' }
+  | { kind: 'ready'; src: string; highlightUnavailable: boolean };
+
+function RangedPreview(props: { page: DocumentPageReference; range: PageRange; showFailure: boolean }) {
+  const [state, setState] = createSignal<RangedPreviewState>({ kind: 'loading' });
+  createEffect(() => ({ page: props.page, range: props.range }), ({ page, range }) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    let src: string | undefined;
+    void getRangedPagePreview(page, range, signal).then(({ png, highlightUnavailable }) => {
+      if (signal.aborted) return;
+      src = URL.createObjectURL(png);
+      setState({ kind: 'ready', src, highlightUnavailable });
+    }).catch(() => {
+      if (!signal.aborted) setState({ kind: 'unavailable' });
+    });
+    return () => {
+      controller.abort();
+      if (src !== undefined) URL.revokeObjectURL(src);
+    };
+  });
+  const preview = () => {
+    const value = state();
+    if (value.kind === 'ready') return value;
+  };
+  return (
+    <>
+      <Show when={state().kind === 'loading'}>
+        <p role="status" class="mt-4 text-sm text-slate-600">Loading page preview…</p>
+      </Show>
+      <Show when={state().kind === 'unavailable' && props.showFailure}><Unavailable /></Show>
+      <Show when={preview()} keyed>
+        {(value) => (
+          <>
+            <Show when={value.highlightUnavailable}>
+              <p role="status" class="mt-4 text-sm text-slate-600">PDF highlight unavailable.</p>
+            </Show>
+            <PreviewImage pageNumber={props.page.pageNumber} src={value.src} showFailure={props.showFailure} />
+          </>
+        )}
       </Show>
     </>
   );
@@ -92,6 +139,7 @@ function SourcePage(props: { page: DocumentPageReference; range: PageRange | und
     const page = extracted();
     if (page) return slicePassage(page.text, props.range);
   });
+  const showPreviewFailure = () => textState().kind !== 'loading';
 
   return (
     <Show when={textState().kind !== 'missing'} fallback={<Unavailable message="Source unavailable." />}>
@@ -111,7 +159,11 @@ function SourcePage(props: { page: DocumentPageReference; range: PageRange | und
           </section>
         )}
       </Show>
-      <PreviewImage page={props.page} />
+      <Show when={props.range} keyed fallback={
+        <PreviewImage pageNumber={props.page.pageNumber} src={getPagePreviewUrl(props.page)} showFailure={showPreviewFailure()} />
+      }>
+        {(range) => <RangedPreview page={props.page} range={range} showFailure={showPreviewFailure()} />}
+      </Show>
     </Show>
   );
 }

@@ -38,6 +38,7 @@ from document_models import (
     ReplayRequest,
 )
 from document_preview import (
+    PageTextRange,
     PreviewExtractionUnavailable,
     PreviewNotFound,
     read_document_page_text,
@@ -109,6 +110,22 @@ def _validate_page_number(value: str) -> str:
 
 
 _PageNumber = Annotated[int, BeforeValidator(_validate_page_number), Path(ge=1)]
+
+
+def _preview_range(request: Request) -> PageTextRange | None:
+    offsets = []
+    for name in ("start", "end"):
+        values = request.query_params.getlist(name)
+        if len(values) != 1:
+            return None
+        value = values[0]
+        if len(value) > 16 or not value.isascii() or not value.isdecimal():
+            return None
+        offsets.append(int(value))
+    start, end = offsets
+    if 0 <= start < end <= 2**53 - 1:
+        return PageTextRange(start, end)
+    return None
 
 
 def _require_same_origin(request: Request) -> None:
@@ -335,15 +352,17 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
     def page_preview(
         document_id: UUID,
         page_number: _PageNumber,
+        request: Request,
     ) -> Response:
         try:
-            png = render_document_page(
+            preview = render_document_page(
                 document_id,
                 page_number,
                 store=get_document_store(),
                 get_storage=get_document_storage,
                 max_upload_bytes=max_upload_bytes,
                 timeout_seconds=settings.extraction_timeout_seconds,
+                text_range=_preview_range(request),
             )
         except PreviewNotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -359,10 +378,11 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
             PdfRunnerUnavailable,
         ) as exc:
             raise _service_unavailable(exc) from exc
-        return Response(
-            png,
-            media_type="image/png",
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        )
+        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        if preview.highlight_applied is not None:
+            headers["X-PDF-Highlight"] = (
+                "applied" if preview.highlight_applied else "unavailable"
+            )
+        return Response(preview.png, media_type="image/png", headers=headers)
 
     return router
