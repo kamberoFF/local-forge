@@ -6,7 +6,7 @@ from pathlib import Path
 from struct import pack
 from time import monotonic, sleep
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zlib import crc32
 
 import pymupdf
@@ -18,6 +18,8 @@ from minio import Minio
 from sqlalchemy import create_engine, update
 
 import pdf_preview
+from document_chunking import chunk_document
+from document_index_store import IndexStore
 from document_models import (
     DocumentSummary,
     ExtractedDocument,
@@ -25,6 +27,7 @@ from document_models import (
     PdfMetadata,
     ProcessingStatus,
 )
+from document_retrieval import DocumentRetrieval
 from document_schema import StoredDocument
 from document_settings import IngestionSettings
 from document_storage import DocumentStorageError
@@ -80,6 +83,199 @@ def test_preview_renders_the_requested_original_page(preview_url):
             assert response.headers["x-content-type-options"] == "nosniff"
             raster = pymupdf.Pixmap(response.content)
             assert raster.pixel(raster.width // 2, raster.height // 2) == expected
+
+
+def _save_text_fixture(monkeypatch, original, text=None):
+    document_id = uuid4()
+    extraction = extract_pdf(
+        original,
+        document_id=document_id,
+        filename="passages.pdf",
+        limits=document_settings.limits,
+    )
+    if text is not None:
+        extraction = extraction.model_copy(
+            update={"pages": (ExtractedPage(page_number=1, text=text),)}
+        )
+    document = DocumentSummary(
+        document_id=document_id,
+        filename="passages.pdf",
+        byte_size=len(original),
+        status=ProcessingStatus.COMPLETED,
+        attempts=1,
+        page_count=1,
+        error_code=None,
+    )
+    store = SimpleNamespace(
+        get_confirmed=lambda _: document,
+        get_extraction=lambda _, *, confirmed_only: (
+            ProcessingStatus.COMPLETED,
+            extraction,
+        ),
+    )
+    monkeypatch.setattr("ingestion.get_document_store", lambda: store)
+    monkeypatch.setattr(
+        "ingestion.get_document_storage",
+        lambda: SimpleNamespace(load=lambda *_: original),
+    )
+    return f"/api/documents/{document_id}/pages/1", extraction.pages[0].text
+
+
+def test_preview_marks_the_selected_occurrence_across_lines_in_raster_space(
+    monkeypatch,
+):
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=180, height=150)
+        page.insert_text((40, 95), "Repeat token", fontsize=12)
+        page.insert_text((40, 115), "Second line", fontsize=12)
+        page.insert_text((40, 40), "Repeat token", fontsize=12)
+        page.set_cropbox(pymupdf.Rect(20, 10, 160, 130))
+        page.set_rotation(90)
+        original = pdf.tobytes()
+        expected_plain = page.get_pixmap(matrix=pymupdf.Matrix(2, 2)).tobytes("png")
+
+    path, text = _save_text_fixture(monkeypatch, original)
+    start = text.rindex("Repeat") + 2
+    end = text.index(" line") + 2
+    with TestClient(app) as client:
+        marked = client.get(f"{path}/preview", params={"start": start, "end": end})
+        plain = client.get(f"{path}/preview")
+
+    assert marked.status_code == 200
+    assert marked.headers["x-pdf-highlight"] == "applied"
+    assert plain.content == expected_plain
+    plain_image = pymupdf.Pixmap(plain.content)
+    marked_image = pymupdf.Pixmap(marked.content)
+    assert (marked_image.width, marked_image.height) == (240, 280)
+    assert (marked_image.width, marked_image.height) == (
+        plain_image.width,
+        plain_image.height,
+    )
+    # Rotation puts the three left-aligned lines in vertical strips, from right to left.
+    for sample in [(80, 90), (40, 69)]:
+        assert plain_image.pixel(*sample)[2] > 245
+        assert marked_image.pixel(*sample)[2] < 235
+    # The first repeated line and the unselected prefix and suffix remain untouched.
+    for sample in [(190, 90), (80, 45), (40, 150)]:
+        assert marked_image.pixel(*sample) == plain_image.pixel(*sample)
+
+
+def test_valid_preview_range_with_unaligned_saved_text_keeps_the_plain_raster(
+    monkeypatch,
+):
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((50, 60), "first followed by repeated text")
+        original = pdf.tobytes()
+    path, saved = _save_text_fixture(
+        monkeypatch, original, "different extraction followed by repeated text"
+    )
+    start = saved.index("repeated text")
+    with TestClient(app) as client:
+        marked = client.get(
+            f"{path}/preview", params={"start": start, "end": len(saved)}
+        )
+        plain = client.get(f"{path}/preview")
+        text = client.get(f"{path}/text")
+
+    assert marked.status_code == 200
+    assert marked.headers["x-pdf-highlight"] == "unavailable"
+    assert marked.content == plain.content
+    assert text.json()["text"][start:] == "repeated text"
+
+
+def test_valid_preview_range_with_overlapping_words_keeps_the_plain_raster(
+    monkeypatch,
+):
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((40, 60), "first phrase")
+        page.insert_text((45, 60), "second phrase")
+        original = pdf.tobytes()
+    path, saved = _save_text_fixture(monkeypatch, original)
+    start = saved.index("second")
+    with TestClient(app) as client:
+        marked = client.get(
+            f"{path}/preview", params={"start": start, "end": start + 6}
+        )
+        plain = client.get(f"{path}/preview")
+
+    assert marked.status_code == 200
+    assert marked.headers["x-pdf-highlight"] == "unavailable"
+    assert marked.content == plain.content
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "?start=0",
+        "?start=1&end=1",
+        "?start=-1&end=4",
+        "?start=+0&end=4",
+        "?start=0.0&end=4",
+        "?start=٠&end=4",
+        "?start=0&start=1&end=4",
+        "?start=0&end=999999999999999999",
+        "?start=0&end=9",
+    ],
+)
+def test_invalid_preview_ranges_use_the_plain_response(monkeypatch, query):
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((50, 60), "evidence")
+        original = pdf.tobytes()
+    path, _ = _save_text_fixture(monkeypatch, original)
+    with TestClient(app) as client:
+        invalid = client.get(f"{path}/preview{query}")
+        plain = client.get(f"{path}/preview")
+
+    assert invalid.status_code == 200
+    assert "x-pdf-highlight" not in invalid.headers
+    assert invalid.content == plain.content
+
+
+def test_ranged_preview_uses_generic_unavailable_when_the_renderer_fails(
+    monkeypatch,
+):
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((50, 60), "evidence")
+        original = pdf.tobytes()
+    path, _ = _save_text_fixture(monkeypatch, original)
+    monkeypatch.setattr(
+        pdf_preview,
+        "_COMMAND",
+        (sys.executable, "-c", "import sys; sys.exit(3)"),
+    )
+    with TestClient(app) as client:
+        response = client.get(f"{path}/preview?start=0&end=4")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Document services are unavailable."}
+    assert "x-pdf-highlight" not in response.headers
+
+
+def test_ranged_preview_uses_generic_unavailable_for_a_missing_original(
+    monkeypatch,
+):
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((50, 60), "evidence")
+        original = pdf.tobytes()
+    path, _ = _save_text_fixture(monkeypatch, original)
+
+    def load(_document_id, _byte_size):
+        raise DocumentStorageError("private object and service details")
+
+    monkeypatch.setattr(
+        "ingestion.get_document_storage", lambda: SimpleNamespace(load=load)
+    )
+    with TestClient(app) as client:
+        response = client.get(f"{path}/preview?start=0&end=4")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Document services are unavailable."}
+    assert "x-pdf-highlight" not in response.headers
 
 
 @pytest.mark.parametrize("page", ["0", "-1", "one", "1.5", "1.0", "+1", "%201"])
@@ -228,9 +424,13 @@ def test_preview_rejects_invalid_renderer_output(
     assert response.json() == {"detail": "Document services are unavailable."}
 
 
-def test_preview_releases_its_single_slot_after_a_timeout(
-    preview_url, monkeypatch, tmp_path
-):
+def test_preview_releases_its_single_slot_after_a_timeout(monkeypatch, tmp_path):
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((50, 60), "evidence")
+        original = pdf.tobytes()
+    path, _ = _save_text_fixture(monkeypatch, original)
+    ranged_path = f"{path}/preview?start=0&end=4"
     started = tmp_path / "renderer-started"
     with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as requests:
         with monkeypatch.context() as fault:
@@ -244,16 +444,16 @@ def test_preview_releases_its_single_slot_after_a_timeout(
                     f"from pathlib import Path; import time; Path({str(started)!r}).touch(); time.sleep(30)",
                 ),
             )
-            stalled = requests.submit(client.get, f"{preview_url}/1/preview")
+            stalled = requests.submit(client.get, ranged_path)
             deadline = monotonic() + 5
             while (
                 not started.exists() and not stalled.done() and monotonic() < deadline
             ):
                 sleep(0.01)
             assert started.exists()
-            busy = client.get(f"{preview_url}/2/preview")
+            busy = client.get(f"{path}/preview")
             timed_out = stalled.result(timeout=5)
-        recovered = client.get(f"{preview_url}/2/preview")
+        recovered = client.get(ranged_path)
 
     assert busy.status_code == timed_out.status_code == 503
     assert (
@@ -262,8 +462,7 @@ def test_preview_releases_its_single_slot_after_a_timeout(
         == {"detail": "Document services are unavailable."}
     )
     assert recovered.status_code == 200
-    raster = pymupdf.Pixmap(recovered.content)
-    assert raster.pixel(raster.width // 2, raster.height // 2) == (0, 0, 255)
+    assert recovered.headers["x-pdf-highlight"] == "applied"
 
 
 @pytest.fixture
@@ -376,3 +575,72 @@ def test_preview_uses_saved_confirmation_and_extraction(preview_services, origin
         assert deleted.status_code == 404
         assert deleted.headers["cache-control"] == "no-store"
         assert deleted.json() == {"detail": "Document not found."}
+
+
+def test_indexed_pdf_serves_reloadable_highlights_without_mutating_original(
+    preview_services,
+):
+    store = get_document_store()
+    storage = get_document_storage()
+    index = IndexStore(IngestionSettings())
+    filename = "indexed.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=240, height=150)
+        page.insert_text((20, 40), "First sentence. Evidence follows.")
+        original = pdf.tobytes()
+        plain = page.get_pixmap(matrix=pymupdf.Matrix(2, 2)).tobytes("png")
+
+    with TestClient(app) as client:
+        response = client.post("/api/documents", files={"file": (filename, original)})
+        assert response.status_code == 202
+        document_id = UUID(response.json()["document_id"])
+        path = f"/api/documents/{document_id}/pages/1"
+        assert client.get(f"{path}/preview?start=0&end=4").status_code == 409
+
+        lease = timedelta(seconds=30)
+        job = store.reserve_dispatch()
+        assert job.document_id == document_id
+        assert store.claim(job, lease) is not None
+        extraction = extract_pdf(
+            original,
+            document_id=document_id,
+            filename=filename,
+            limits=document_settings.limits,
+        )
+        store.finish(job, extraction)
+        indexing = index.reserve_dispatch()
+        assert indexing.document_id == document_id
+        assert index.claim(indexing, lease)
+        digest = "7" * 64
+        vector = (1.0,) + (0.0,) * 767
+        assert index.prepare_contract(indexing, digest)
+        chunks = chunk_document(extraction)
+        assert index.publish(indexing, chunks, [vector], digest)
+
+        (chunk,) = DocumentRetrieval(IngestionSettings()).search_embedded(
+            "evidence", vector, digest
+        )
+        assert chunk.document_id == document_id
+        ranged_path = (
+            f"{path}/preview?start={chunk.start_offset}&end={chunk.end_offset}"
+        )
+        marked = client.get(ranged_path)
+        reloaded = client.get(ranged_path)
+        assert marked.status_code == reloaded.status_code == 200
+        assert marked.headers["x-pdf-highlight"] == "applied"
+        assert reloaded.headers["x-pdf-highlight"] == "applied"
+        assert marked.content == reloaded.content
+        assert marked.content != plain
+        sentence_start = chunk.start_offset + chunk.text.index("Evidence follows.")
+        narrowed = client.get(
+            f"{path}/preview",
+            params={"start": sentence_start, "end": chunk.end_offset},
+        )
+        assert narrowed.status_code == 200
+        assert narrowed.headers["x-pdf-highlight"] == "applied"
+        assert narrowed.content not in (plain, marked.content)
+        assert client.get(f"{path}/preview").content == plain
+        assert storage.load(document_id, len(original)) == original
+
+        assert client.delete(f"/api/documents/{document_id}").status_code == 202
+        assert client.get(ranged_path).status_code == 404
