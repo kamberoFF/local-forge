@@ -36,7 +36,9 @@ function slicePassage(text: string, range: PageRange | undefined) {
 
 function PassageMark(props: { text: string }) {
   let mark: HTMLElement | undefined;
-  onSettled(() => mark?.scrollIntoView({ block: 'center' }));
+  onSettled(() => {
+    mark?.scrollIntoView({ block: 'center' });
+  });
   return <mark ref={mark} class="bg-amber-200 text-slate-950">{props.text}</mark>;
 }
 
