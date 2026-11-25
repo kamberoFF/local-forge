@@ -81,6 +81,13 @@ class RetrievedChunk:
     text: str
 
 
+@dataclass(frozen=True, slots=True)
+class CandidateRanks:
+    vector: tuple[UUID, ...]
+    lexical: tuple[UUID, ...]
+    fused: tuple[UUID, ...]
+
+
 class RetrievalError(Exception):
     def __init__(self) -> None:
         super().__init__("Document retrieval is unavailable.")
@@ -160,23 +167,31 @@ class DocumentRetrieval:
         self, question: str, embedding: tuple[float, ...], embedding_digest: str
     ) -> tuple[RetrievedChunk, ...]:
         """Run the database phase with a vector from the pinned question model."""
+        _, chunks = self.search_embedded_with_candidates(
+            question, embedding, embedding_digest
+        )
+        return chunks
+
+    def search_embedded_with_candidates(
+        self, question: str, embedding: tuple[float, ...], embedding_digest: str
+    ) -> tuple[CandidateRanks, tuple[RetrievedChunk, ...]]:
+        """Capture both candidate orders and the production results in one snapshot."""
         try:
             with self._sessions.begin() as session:
                 _prepare_search(session, embedding_digest)
-                vector_ids = session.scalars(
-                    _VECTOR_CANDIDATES, {"embedding": embedding}
-                ).all()
-                lexical_ids = session.scalars(
-                    _LEXICAL_CANDIDATES, {"question": question}
-                ).all()
+                vector_ids = tuple(
+                    session.scalars(_VECTOR_CANDIDATES, {"embedding": embedding})
+                )
+                lexical_ids = tuple(
+                    session.scalars(_LEXICAL_CANDIDATES, {"question": question})
+                )
                 scores: dict[UUID, float] = defaultdict(float)
                 for branch in (vector_ids, lexical_ids):
                     for rank, chunk_id in enumerate(branch, 1):
                         scores[chunk_id] += 1 / (_RRF_K + rank)
-                ordered_ids = sorted(
-                    scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id)
-                )[:_RESULT_LIMIT]
-                return _load_chunks(session, ordered_ids)
+                ordered_ids = sorted(scores, key=lambda key: (-scores[key], key))
+                ranks = CandidateRanks(vector_ids, lexical_ids, tuple(ordered_ids))
+                return ranks, _load_chunks(session, ordered_ids[:_RESULT_LIMIT])
         except SQLAlchemyError:
             raise RetrievalError() from None
 

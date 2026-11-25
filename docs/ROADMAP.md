@@ -43,6 +43,7 @@ See the [operator verification and baseline](operational-visibility-verification
 - Uploaded 52 synthetic PDFs and let both workers publish 10,000 chunks. Exact, paraphrased, and Bulgarian questions cited their expected pages. Citation IDs and offsets matched PostgreSQL and the saved extraction. An out-of-corpus question returned insufficient evidence.
 - Followed a streamed citation in Chrome. The PNG matched the original page on navigation and reload, and the answer stayed open in its original tab. A blank page matched its original raster. An instruction-like excerpt produced only valid same-origin citation links.
 - Verified the cosine HNSW and full-text GIN candidate plans under production planner settings. Recorded 30 warm and three model-cold live answers with their citations, previews, and model residency. The warm median to first validated paragraph was 839 ms on the RTX 4050 Laptop GPU.
+- Replayed 13 answerable English and Bulgarian prompts against the archived 10,000 chunks. Eight expected passages reached the candidate pool and the fused top five. Five missed both pools, including the documented terrapin paraphrase. The next retrieval experiment targets candidate recall. [Candidate recall and ranks](retrieval-verification.md#recorded-candidate-recall)
 - Passed 191 backend tests against the isolated stack, including the existing chat contract. Eleven optional cases were skipped. Both live embedding smoke tests passed separately. Alembic and Ruff checks passed.
 - Passed 21 frontend tests, lint, TypeScript checks, and the production build.
 
