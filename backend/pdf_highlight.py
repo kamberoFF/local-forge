@@ -1,7 +1,44 @@
+from dataclasses import dataclass
 from hashlib import sha256
 from math import isfinite
+from typing import NotRequired, TypedDict
 
 import pymupdf
+
+type _Bounds = tuple[float, float, float, float]
+type _LineId = tuple[int, int]
+type _ExtractedWord = tuple[float, float, float, float, str, int, int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class _Word:
+    bounds: _Bounds
+    text: str
+    line_id: _LineId
+    index_on_line: int
+
+
+class _Glyph(TypedDict):
+    c: str
+    bbox: _Bounds
+
+
+class _Span(TypedDict):
+    chars: list[_Glyph]
+
+
+class _Line(TypedDict):
+    dir: tuple[float, float]
+    spans: list[_Span]
+
+
+class _Block(TypedDict):
+    number: int
+    lines: NotRequired[list[_Line]]
+
+
+class _RawPage(TypedDict):
+    blocks: list[_Block]
 
 
 def mark_pdf_page(
@@ -15,49 +52,56 @@ def mark_pdf_page(
     ):
         return False
 
-    words = page.get_text("words", sort=True, textpage=text_page)
+    extracted: list[_ExtractedWord] = page.get_text(
+        "words", sort=True, textpage=text_page
+    )
+    words = [
+        _Word((x0, y0, x1, y1), content, (block, line), index)
+        for x0, y0, x1, y1, content, block, line, index in extracted
+    ]
     if not words or not _has_stable_reading_order(words):
         return False
 
     # PyMuPDF inserts spacing to reproduce the page layout. Align the remaining
     # characters in reading order so identical words at different offsets stay distinct.
-    if "".join(word[4] for word in words) != "".join(text.split()):
+    if "".join(word.text for word in words) != "".join(text.split()):
         return False
     first = len("".join(text[:start].split()))
     last = first + len("".join(text[start:end].split()))
     if first == last:
         return False
 
-    selected = []
+    selected: list[tuple[_Word, int, int]] = []
     offset = 0
     for word in words:
-        next_offset = offset + len(word[4])
+        next_offset = offset + len(word.text)
         if offset >= last:
             break
         if first < next_offset:
             selected.append((word, max(first - offset, 0), last - offset))
         offset = next_offset
 
+    raw_page: _RawPage = text_page.extractRAWDICT()
     lines = {
         (block["number"], index): line
-        for block in text_page.extractRAWDICT()["blocks"]
+        for block in raw_page["blocks"]
         for index, line in enumerate(block.get("lines", ()))
     }
-    words_by_line = {}
-    boxes = []
+    words_by_line: dict[_LineId, list[list[_Glyph]]] = {}
+    boxes: list[pymupdf.Rect] = []
     for word, first_char, last_char in selected:
-        line_id = word[5:7]
+        line_id = word.line_id
         if line_id not in words_by_line:
             line = lines.get(line_id)
             if line is None or line["dir"] != (1.0, 0.0):
                 return False
             words_by_line[line_id] = _word_glyphs(line)
         line_words = words_by_line[line_id]
-        if word[7] >= len(line_words):
+        if word.index_on_line >= len(line_words):
             return False
-        glyphs = line_words[word[7]]
-        word_box = pymupdf.Rect(word[:4])
-        if "".join(glyph["c"] for glyph in glyphs) != word[4]:
+        glyphs = line_words[word.index_on_line]
+        word_box = pymupdf.Rect(word.bounds)
+        if "".join(glyph["c"] for glyph in glyphs) != word.text:
             return False
         bounds = pymupdf.EMPTY_RECT()
         for glyph in glyphs[first_char:last_char]:
@@ -91,14 +135,14 @@ def mark_pdf_page(
     return True
 
 
-def _has_stable_reading_order(words: list) -> bool:
+def _has_stable_reading_order(words: list[_Word]) -> bool:
     # The sorted text extractor regroups sorted words into lines by their top
     # or bottom edge within three points, then orders the lines by bottom edge.
     # Require that this regrouping leaves the order intact and words do not overlap.
-    previous = line = pymupdf.Rect(words[0][:4])
+    previous = line = pymupdf.Rect(words[0].bounds)
     previous_bottom = -float("inf")
     for word in words[1:]:
-        rect = pymupdf.Rect(word[:4])
+        rect = pymupdf.Rect(word.bounds)
         if abs(rect.y0 - line.y0) <= 3 or abs(rect.y1 - line.y1) <= 3:
             if rect.x0 < previous.x1:
                 return False
@@ -112,9 +156,9 @@ def _has_stable_reading_order(words: list) -> bool:
     return line.y1 >= previous_bottom
 
 
-def _word_glyphs(line: dict) -> list[list[dict]]:
-    words = []
-    glyphs = []
+def _word_glyphs(line: _Line) -> list[list[_Glyph]]:
+    words: list[list[_Glyph]] = []
+    glyphs: list[_Glyph] = []
     for span in line["spans"]:
         for glyph in span["chars"]:
             if glyph["c"].isspace():

@@ -164,7 +164,7 @@ export default function Ask() {
                               href={`${paths.documents(citation.documentId).pages(citation.pageNumber)}?start=${citation.displayRange.start}&end=${citation.displayRange.end}`}
                               target="_blank"
                               rel="noopener"
-                              aria-label={`${citation.filename || 'Uploaded PDF'} · Page ${citation.pageNumber}`}
+                              aria-label={`[${citation.number}] ${citation.filename || 'Uploaded PDF'} · Page ${citation.pageNumber}`}
                               class="inline-block break-words rounded-md bg-sky-50 px-2 py-1 text-sm font-medium text-sky-800 underline"
                             >
                               [{citation.number}]

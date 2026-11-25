@@ -124,7 +124,9 @@ def _citation(chunk: RetrievedChunk, question: str) -> dict[str, str | int | Non
         "end_offset": chunk.end_offset,
     }
     if chunk.end_offset - chunk.start_offset == len(chunk.text):
-        highlight = select_highlight(question, chunk.text)
+        highlight = select_highlight(
+            question, chunk.text, at_page_start=chunk.start_offset == 0
+        )
         if highlight is not None:
             start, end = highlight
             citation["highlight_start_offset"] = chunk.start_offset + start

@@ -27,6 +27,7 @@ from minio import Minio
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
+from document_answers import get_document_retrieval
 from document_broker import connect_broker, publish_message
 from document_chunking import chunk_document
 from document_index_store import IndexStore
@@ -170,12 +171,14 @@ def stack(monkeypatch):
     )
     get_document_store.cache_clear()
     get_document_storage.cache_clear()
+    get_document_retrieval.cache_clear()
     try:
         with TestClient(app) as client:
             yield engine, client, settings
     finally:
         get_document_store.cache_clear()
         get_document_storage.cache_clear()
+        get_document_retrieval.cache_clear()
         engine.dispose()
         try:
             with admin.connect() as connection:

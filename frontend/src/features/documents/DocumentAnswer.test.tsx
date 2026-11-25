@@ -101,7 +101,7 @@ test('renders each complete cited paragraph during streaming and keeps labels in
       await stream.writeBytes(bytes.slice(split));
 
       expect(await view.findByText(paragraph.text)).toBeInTheDocument();
-      const link = view.getByRole('link', { name: `${citation.filename} · Page 2` });
+      const link = view.getByRole('link', { name: `[1] ${citation.filename} · Page 2` });
       expect(link).toHaveTextContent('[1]');
       expect(link).toHaveAttribute('href', `/documents/${documentId}/pages/2?start=6&end=21`);
       expect(link).toHaveAttribute('target', '_blank');
@@ -110,11 +110,11 @@ test('renders each complete cited paragraph during streaming and keeps labels in
         { ...nextParagraph.citations[1], ...narrowed },
       ] });
       expect(await view.findByText(nextParagraph.text)).toBeInTheDocument();
-      const newSource = view.getByRole('link', { name: 'Uploaded PDF · Page 3' });
+      const newSource = view.getByRole('link', { name: '[2] Uploaded PDF · Page 3' });
       expect(newSource).toHaveTextContent('[2]');
       expect(newSource).toHaveAttribute('href', `/documents/${documentId}/pages/3?start=0&end=40`);
       expect(newSource).toHaveAttribute('target', '_blank');
-      const repeatedLinks = view.getAllByRole('link', { name: `${citation.filename} · Page 2` });
+      const repeatedLinks = view.getAllByRole('link', { name: `[1] ${citation.filename} · Page 2` });
       expect(repeatedLinks).toHaveLength(2);
       for (const repeatedLink of repeatedLinks) {
         expect(repeatedLink).toHaveTextContent('[1]');
@@ -149,7 +149,7 @@ test('cancels the request, marks the existing answer incomplete, and ignores lat
   expect(fetchDocument.mock.calls[0]?.[1].signal?.aborted).toBe(true);
   expect(await view.findByRole('alert')).toHaveTextContent('Answer incomplete. Request canceled.');
   expect(view.getByText(paragraph.text)).toBeInTheDocument();
-  expect(view.getByRole('link', { name: `${citation.filename} · Page 2` })).toHaveTextContent('[1]');
+  expect(view.getByRole('link', { name: `[1] ${citation.filename} · Page 2` })).toHaveTextContent('[1]');
 
   await ask(view, 'Second question');
   await second.write({ ...nextParagraph, text: 'A fresh answer.' });
@@ -157,7 +157,7 @@ test('cancels the request, marks the existing answer incomplete, and ignores lat
   await second.write(answered);
   await view.findByText('Answer complete.');
   expect(view.getByText('A fresh answer.')).toBeInTheDocument();
-  expect(view.getByRole('link', { name: 'Uploaded PDF · Page 3' })).toHaveTextContent('[1]');
+  expect(view.getByRole('link', { name: '[1] Uploaded PDF · Page 3' })).toHaveTextContent('[1]');
   expect(view.queryByText(paragraph.text)).toBeNull();
   expect(view.queryByText('A late paragraph.')).toBeNull();
   expect(view.queryByRole('alert')).toBeNull();
@@ -213,7 +213,7 @@ test('scrolls the exact saved passage into view on opening and reloading its lin
   const scrollIntoView = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { value: scrollIntoView, configurable: true });
   try {
-    const path = `${sourcePath}?start=7&end=22`;
+    const path = `${sourcePath}?start=0000000000000007&end=0000000000000022`;
     const { artifact } = await captureArtifact(async () => {
       for (let i = 0; i < 2; i++) {
         const view = renderApp(path);
@@ -244,6 +244,26 @@ test.each(['', '?start=7', '?start=7&end=99', '?start=7&end=7', '?start=-1&end=2
   const content = await view.findByText(/^😀 head/, { selector: 'pre' });
   expect(content.textContent).toBe(sourceText);
   expect(view.container.querySelector('mark')).toBeNull();
+});
+
+test.each([
+  '?start=00000000000000007&end=22',
+  '?start=7&end=00000000000000022',
+  '?start=٧&end=22',
+  '?start=7&end=9007199254740992',
+])('opens a plain preview for an invalid offset (%s)', async (query) => {
+  const fetchDocument = stubPageText();
+  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { value: vi.fn(), configurable: true });
+  try {
+    const view = renderApp(`${sourcePath}${query}`);
+    expect(await view.findByRole('img', { name: 'Original PDF page 2' }))
+      .toHaveAttribute('src', `/api${sourcePath}/preview`);
+    expect(await view.findByText(/^😀 head/, { selector: 'pre' })).toHaveTextContent('<b>evidence</b>');
+    expect(view.container.querySelector('mark')).toBeNull();
+    expect(fetchDocument).toHaveBeenCalledTimes(1);
+  } finally {
+    Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+  }
 });
 
 test.each([true, false])('reports a failed ranged preview when text availability is %s', async (textAvailable) => {

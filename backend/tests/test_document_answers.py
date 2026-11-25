@@ -317,6 +317,96 @@ def test_ask_falls_back_to_the_chunk_when_no_sentence_can_be_selected(
     assert paragraph["citations"] == [{**_CITATION, "end_offset": source.end_offset}]
 
 
+@pytest.mark.parametrize(
+    ("chunk_start", "before", "passage"),
+    [
+        (18, "", "stays under the graphite sleeve."),
+        (18, "With a graphite gasket in place. ", "Keep the graphite sleeve here."),
+        (0, "", "Keep the graphite sleeve here."),
+    ],
+    ids=["unconfirmed-start", "later-complete-match", "page-start"],
+)
+def test_ask_requires_a_confirmed_start_for_the_winning_sentence(
+    retrieval, upstream, chunk_start, before, passage
+):
+    _, responses = upstream
+    text = before + passage + " Store the wrench separately."
+    source = replace(
+        _SOURCE, text=text, start_offset=chunk_start, end_offset=chunk_start + len(text)
+    )
+    retrieval.chunks = (source,)
+    responses.append(
+        httpx.Response(
+            200, stream=_UpstreamStream([_ollama_record(_PARAGRAPH, done=True)])
+        )
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/documents/ask", json={"question": "Where is the graphite sleeve?"}
+        )
+
+    paragraph, _ = map(json.loads, response.iter_lines())
+    expected = {
+        **_CITATION,
+        "start_offset": chunk_start,
+        "end_offset": source.end_offset,
+    }
+    if before or chunk_start == 0:
+        expected.update(
+            highlight_start_offset=chunk_start + len(before),
+            highlight_end_offset=chunk_start + len(before) + len(passage),
+        )
+    assert paragraph["citations"] == [expected]
+
+
+@pytest.mark.parametrize(
+    ("text", "passage"),
+    [
+        (
+            "Apply the seal at 5 p.m. before replacing the graphite sleeve. "
+            "Store the wrench separately.",
+            "Apply the seal at 5 p.m. before replacing the graphite sleeve.",
+        ),
+        (
+            "🚀 Field notes. Use replacement parts, e.g.\n"
+            "graphite sleeves from the workshop. Log each inspection.",
+            "Use replacement parts, e.g.\ngraphite sleeves from the workshop.",
+        ),
+        (
+            "End the checks at 5 p.m. Replace the graphite sleeve. "
+            "Store the wrench separately.",
+            None,
+        ),
+    ],
+    ids=["time", "wrapped-example", "ambiguous-boundary"],
+)
+def test_ask_handles_compound_dotted_abbreviations(retrieval, upstream, text, passage):
+    _, responses = upstream
+    retrieval.chunks = (
+        replace(_SOURCE, text=text, start_offset=0, end_offset=len(text)),
+    )
+    responses.append(
+        httpx.Response(
+            200, stream=_UpstreamStream([_ollama_record(_PARAGRAPH, done=True)])
+        )
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/documents/ask", json={"question": "Which graphite sleeve or sleeves?"}
+        )
+
+    paragraph, _ = map(json.loads, response.iter_lines())
+    expected = {**_CITATION, "start_offset": 0, "end_offset": len(text)}
+    if passage is not None:
+        start = text.index(passage)
+        expected.update(
+            highlight_start_offset=start, highlight_end_offset=start + len(passage)
+        )
+    assert paragraph["citations"] == [expected]
+
+
 def test_ask_streams_only_done_for_explicit_abstention(retrieval, upstream):
     _, responses = upstream
     stream = _UpstreamStream([_ollama_record('{"type":"abstain"}', done=True)])
