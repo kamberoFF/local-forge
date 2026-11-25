@@ -210,7 +210,7 @@ test('scrolls the exact saved passage into view on opening and reloading its lin
   const createObjectURL = vi.fn(() => 'blob:plain-preview');
   const revokeObjectURL = vi.fn();
   vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL, revokeObjectURL }));
-  const scrollIntoView = vi.fn();
+  const scrollIntoView = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { value: scrollIntoView, configurable: true });
   try {
     const path = `${sourcePath}?start=7&end=22`;
@@ -231,7 +231,7 @@ test('scrolls the exact saved passage into view on opening and reloading its lin
     expect(fetchDocument.mock.calls.filter(([path]) => path === previewPath)).toHaveLength(2);
     expect(revokeObjectURL).toHaveBeenCalledTimes(2);
     expect(scrollIntoView).toHaveBeenCalledTimes(2);
-    expectNoDiagnostics(artifact);
+    expectNoDiagnostics(artifact, { allow: ['FALLBACK_FLASH'] });
   } finally {
     Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
   }

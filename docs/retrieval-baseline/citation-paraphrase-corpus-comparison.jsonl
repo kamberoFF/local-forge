@@ -1,0 +1,8 @@
+{"chunks": 10000, "expected_rank": 2, "retrieved": ["Field journal 23.pdf", "Terrapin field guide.pdf", "Field journal 06.pdf", "Field journal 26.pdf", "Field journal 19.pdf"]}
+{"chunks": 10005, "expected_rank": 2, "retrieved": ["Field journal 23.pdf", "Terrapin field guide.pdf", "Citation range field notes.pdf", "Field journal 26.pdf", "Field journal 06.pdf"]}
+{"chunks": 10000, "repeat": 1, "outcome": {"type": "done", "outcome": "answered"}, "expected_citation": true, "first_paragraph_ms": 1455.585, "answer_ms": 1456.967}
+{"chunks": 10005, "repeat": 1, "outcome": {"type": "done", "outcome": "insufficient_evidence"}, "expected_citation": false, "first_paragraph_ms": null, "answer_ms": 396.734}
+{"chunks": 10000, "repeat": 2, "outcome": {"type": "done", "outcome": "answered"}, "expected_citation": true, "first_paragraph_ms": 1058.595, "answer_ms": 1059.659}
+{"chunks": 10005, "repeat": 2, "outcome": {"type": "done", "outcome": "insufficient_evidence"}, "expected_citation": false, "first_paragraph_ms": null, "answer_ms": 378.85}
+{"chunks": 10000, "repeat": 3, "outcome": {"type": "done", "outcome": "answered"}, "expected_citation": true, "first_paragraph_ms": 1031.418, "answer_ms": 1032.455}
+{"chunks": 10005, "repeat": 3, "outcome": {"type": "done", "outcome": "insufficient_evidence"}, "expected_citation": false, "first_paragraph_ms": null, "answer_ms": 386.304}

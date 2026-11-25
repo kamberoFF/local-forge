@@ -171,6 +171,53 @@ def preview(api, files, filename, source):
     return elapsed
 
 
+def highlighted_source(api, files, filename, source, events, pool):
+    citation = next(
+        citation
+        for event in events[:-1]
+        for citation in event["citations"]
+        if (citation["document_id"], citation["page_number"]) == source
+    )
+    start = citation.get("highlight_start_offset", citation["start_offset"])
+    end = citation.get("highlight_end_offset", citation["end_offset"])
+    document_id, page_number = source
+    path = f"/api/documents/{document_id}/pages/{page_number}"
+
+    def read(suffix, **kwargs):
+        started = monotonic()
+        response = api.get(f"{path}/{suffix}", **kwargs)
+        elapsed = milliseconds(started)
+        response.raise_for_status()
+        assert response.headers["cache-control"] == "no-store"
+        return response, elapsed
+
+    started = monotonic()
+    text_future = pool.submit(read, "text")
+    png_future = pool.submit(read, "preview", params={"start": start, "end": end})
+    text_response, text_ms = text_future.result()
+    png_response, png_ms = png_future.result()
+    source_ms = milliseconds(started)
+
+    page_text = text_response.json()
+    with pymupdf.open(stream=pdf_bytes(FIXTURES[filename])) as pdf:
+        authored = pdf[page_number - 1].get_text("text", sort=True)
+    assert page_text == {"page_number": page_number, "text": authored}
+    assert 0 <= start < end <= len(authored)
+    assert png_response.headers["content-type"] == "image/png"
+    assert png_response.headers["x-pdf-highlight"] == "applied"
+    actual = pymupdf.Pixmap(png_response.content)
+    expected = expected_raster(files, filename, page_number)
+    assert (actual.width, actual.height) == (expected.width, expected.height)
+    assert actual.samples != expected.samples
+    return {
+        "source_text_ms": text_ms,
+        "highlighted_preview_ms": png_ms,
+        "highlighted_source_ms": source_ms,
+        "highlight_range": [start, end],
+        "full_chunk_fallback": "highlight_start_offset" not in citation,
+    }
+
+
 async def measure_search(
     path: Path, settings: OllamaEmbeddingSettings, warm_trials: int
 ) -> AsyncIterator[dict]:
@@ -212,6 +259,7 @@ def main():
     parser.add_argument("--api", default="http://127.0.0.1:18084")
     parser.add_argument("--warm", type=int, default=30)
     parser.add_argument("--cold", type=int, default=3)
+    parser.add_argument("--highlighted", action="store_true")
     args = parser.parse_args()
     args.results.parent.mkdir(parents=True, exist_ok=True)
     if args.results.exists():
@@ -242,6 +290,7 @@ def main():
         httpx.Client(
             base_url=str(ollama.base_url), timeout=10, trust_env=False
         ) as provider,
+        ThreadPoolExecutor(max_workers=2) as source_pool,
     ):
         write(
             {
@@ -270,7 +319,7 @@ def main():
                 ("warm", KNOWN[index % len(KNOWN)])
                 for index in range(from_trial, to_trial)
             )
-        for kind, key in batches:
+        for trial, (kind, key) in enumerate(batches):
             result = {"trial": kind, "question": key}
             try:
                 if kind == "cold":
@@ -282,8 +331,23 @@ def main():
                 result.update(timing)
                 source = verify_answer(api, engine, files, key, events)
                 if source is not None:
-                    result["preview_ms"] = preview(api, files, filename, source)
                     result["source"] = source
+                    highlight_first = (
+                        args.highlighted and kind == "warm" and trial % 2 == 1
+                    )
+                    if highlight_first:
+                        result.update(
+                            highlighted_source(
+                                api, files, filename, source, events, source_pool
+                            )
+                        )
+                    result["preview_ms"] = preview(api, files, filename, source)
+                    if args.highlighted and not highlight_first:
+                        result.update(
+                            highlighted_source(
+                                api, files, filename, source, events, source_pool
+                            )
+                        )
                 else:
                     result["outcome"] = "insufficient_evidence"
             except Exception as error:

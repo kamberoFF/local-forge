@@ -12,8 +12,16 @@ records = [
     json.loads(line) for line in args.samples.read_text(encoding="utf-8").splitlines()
 ]
 
+answer_metrics = (
+    "first_paragraph_ms",
+    "answer_ms",
+    "preview_ms",
+    "source_text_ms",
+    "highlighted_preview_ms",
+    "highlighted_source_ms",
+)
 for tag, metrics in (
-    ("warm", ("first_paragraph_ms", "answer_ms", "preview_ms")),
+    ("warm", answer_metrics),
     ("search", ("embedding_ms", "retrieval_ms")),
 ):
     selected = [record for record in records if record["trial"] == tag]
@@ -40,7 +48,7 @@ for row in (record for record in records if record["trial"] == "cold"):
     print(
         "cold",
         row["question"],
-        *(row.get(key) for key in ("first_paragraph_ms", "answer_ms", "preview_ms")),
+        {key: row[key] for key in answer_metrics if key in row},
     )
     if "residency" in row:
         print(

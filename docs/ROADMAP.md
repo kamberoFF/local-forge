@@ -11,6 +11,7 @@
 - Retrieval and cited answers. Hybrid retrieval ranks indexed chunks, Ollama streams grounded answers, and citations open the original PDF page.
 - Operational visibility. Committed extraction transitions produce JSON lifecycle records. Optional OpenTelemetry and Prometheus metrics show ingestion latency, retries, and backlog freshness.
 - Document deletion. Documents removes a confirmed upload from the collection and future answers. The extraction worker removes the original from MinIO and retries interrupted cleanup. See the [verified milestone and baseline](document-deletion-verification.md).
+- Citation highlighting. Numbered citations open the saved passage and an annotated original PDF page. Direct links preserve the mark on reload. See the [browser verification and timings](citation-highlighting-verification.md).
 
 ## Document deletion
 

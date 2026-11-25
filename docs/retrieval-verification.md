@@ -102,13 +102,13 @@ $env:VITE_API_PROXY_TARGET = 'http://127.0.0.1:18084'
 bun run dev --host 127.0.0.1 --port 15184
 ```
 
-With Chrome installed, run the browser check from `backend/`. Set `$retrievalOutput` to the same directory that contains the generated manifest.
+With Chrome installed, run the browser check from `backend/` after the timing run. Keep both workers running for the disposable PDF. Set `$retrievalOutput` to the directory that contains the augmented manifest.
 
 ```powershell
-uv run --locked --with playwright==1.65.2 python -m verification.check_retrieval_browser "$retrievalOutput/manifest.json"
+uv run --locked --with playwright==1.65.2 --env-file ../retrieval.env python -m verification.check_retrieval_browser "$retrievalOutput/citation-manifest.json"
 ```
 
-The check submits the exact identifier and opens its citation in a new tab. It compares the response pixels to the original PDF page and repeats the comparison after reload. It verifies that the completed answer stays open, that a missing preview shows an accessible error, and that the instruction-like passage produces only links to valid pages on the app's origin.
+The check opens a numbered citation in a new tab. It verifies the saved text mark and the placement of the PDF mark, then reloads the URL and checks both again. It verifies the plain raster, full-chunk fallback, and same-origin links. The check uploads and deletes a disposable source and verifies that the open answer remains visible. See the [citation highlighting verification](citation-highlighting-verification.md) for the recorded results and timings.
 
 When you finish, stop Vite, the API, the dedicated Ollama server, and the Compose services. Run `docker compose @retrievalCompose stop` from the repository root to keep the fixture volumes.
 
