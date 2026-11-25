@@ -78,6 +78,18 @@ uv run --locked --env-file ../.env python -m document_index retry $documentId --
 
 A successful retry returns a `pending` summary with zero attempts. You can schedule a retry during a RabbitMQ outage. The worker dispatches the pending job when it reconnects. Both commands exit nonzero and report errors on standard error. If a retry is rejected, run `status` again to see the current state and token.
 
+## Rebuild an older document index
+
+From `backend/`, run the rebuild command with the document UUID and your PostgreSQL environment settings.
+
+```powershell
+uv run --locked --env-file ../.env python -m document_index rebuild $documentId
+```
+
+The command removes that document's indexed chunks and schedules one indexing job in the same transaction. Search excludes the document until the worker publishes the replacement chunks from the saved extraction. The original PDF, extraction, and existing page range links remain available throughout.
+
+You can schedule a rebuild while RabbitMQ is offline. Repeating the command returns the current job when indexing is in progress or its revision is already current or newer. If indexing fails, use the current failure token with `retry`.
+
 ## Delete a document
 
 `DELETE /api/documents/{document_id}` returns `202 Accepted` once the confirmed upload and its processed data have been removed and original cleanup is queued. Poll the URL in `Location`. It returns `200` with `{"status":"pending"}` while the original is still awaiting cleanup, `204` after cleanup, or `409` if the document still exists. An upload reservation awaiting confirmation cannot be deleted. Repeating a delete returns the same `202` while cleanup is pending and `204` once it is complete.

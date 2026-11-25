@@ -12,6 +12,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, func, insert, select, text, update
 
+from document_chunking import CHUNKING_REVISION
 from document_index_schema import IndexContract, IndexJob, StoredChunk
 from document_models import ExtractedDocument, ExtractedPage, PdfMetadata
 from document_schema import StoredDocument
@@ -74,6 +75,7 @@ def _cli(*arguments, env=None):
         ("status", _DOCUMENT_TEXT),
         ("status", uuid4(), f"--{_DOCUMENT_TEXT}"),
         ("retry", uuid4(), "--failure-token", _DOCUMENT_TEXT),
+        ("rebuild", _DOCUMENT_TEXT),
     ],
 )
 def test_invalid_arguments_do_not_echo_supplied_values(arguments):
@@ -191,6 +193,89 @@ def _save_failed_job(connection):
         )
     )
     return document_id, failure_token
+
+
+@pytest.mark.parametrize(
+    "revision_delta", [-1, 0, 1], ids=["older", "current", "newer"]
+)
+def test_rebuild_only_retires_chunks_from_an_older_revision(
+    index_database, revision_delta
+):
+    dispatch_id = uuid4()
+    chunk_id = uuid4()
+    with index_database.begin() as connection:
+        document_id = _save_extraction(connection)
+        model = {
+            "embedding_model": "embeddinggemma:300m",
+            "embedding_digest": "1" * 64,
+        }
+        connection.execute(insert(IndexContract).values(singleton=True, **model))
+        connection.execute(
+            insert(IndexJob).values(
+                document_id=document_id,
+                status="indexed",
+                attempts=2,
+                dispatch_id=dispatch_id,
+                chunking_revision=CHUNKING_REVISION + revision_delta,
+                chunk_count=1,
+                **model,
+            )
+        )
+        connection.execute(
+            insert(StoredChunk).values(
+                chunk_id=chunk_id,
+                document_id=document_id,
+                page_number=1,
+                start_offset=0,
+                end_offset=len(_DOCUMENT_TEXT),
+                chunk_text=_DOCUMENT_TEXT,
+                embedding=(1.0,) + (0.0,) * 767,
+            )
+        )
+
+    first = _cli("rebuild", document_id)
+    assert first.returncode == 0, first.stderr
+    assert first.stderr == ""
+    if revision_delta >= 0:
+        assert json.loads(first.stdout) == {
+            "document_id": str(document_id),
+            "status": "indexed",
+            "attempts": 2,
+            "chunk_count": 1,
+        }
+        with index_database.connect() as connection:
+            indexed = connection.execute(select(IndexJob)).one()
+            assert indexed.dispatch_id == dispatch_id
+            assert indexed.chunking_revision == CHUNKING_REVISION + revision_delta
+            assert connection.scalars(select(StoredChunk.chunk_id)).one() == chunk_id
+        return
+    assert json.loads(first.stdout) == {
+        "document_id": str(document_id),
+        "status": "pending",
+        "attempts": 0,
+        "chunk_count": None,
+    }
+    with index_database.connect() as connection:
+        replacement = connection.execute(select(IndexJob)).one()
+        assert replacement.dispatch_id != dispatch_id
+        assert replacement.dispatch_at <= connection.scalar(
+            select(func.clock_timestamp())
+        )
+        assert replacement.chunking_revision is None
+        assert replacement.embedding_model is None
+        assert replacement.embedding_digest is None
+        assert connection.execute(select(StoredChunk.chunk_id)).all() == []
+        assert (
+            connection.scalar(select(StoredDocument.extraction))["pages"][0]["text"]
+            == _DOCUMENT_TEXT
+        )
+        assert connection.scalar(select(IndexContract.embedding_digest)) == "1" * 64
+
+    repeat = _cli("rebuild", document_id)
+    assert repeat.returncode == 0, repeat.stderr
+    assert repeat.stdout == first.stdout
+    with index_database.connect() as connection:
+        assert connection.execute(select(IndexJob)).one() == replacement
 
 
 def test_concurrent_retries_schedule_one_pending_job_without_broker_settings(
