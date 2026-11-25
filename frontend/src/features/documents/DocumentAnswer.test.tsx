@@ -195,7 +195,17 @@ test('opens the original page route directly on each load and reports an unavail
 });
 
 test('scrolls the exact saved passage into view on opening and reloading its link', async () => {
-  const fetchDocument = stubPageText();
+  const previewPath = `/api${sourcePath}/preview?start=7&end=22`;
+  const fetchDocument = stubApi((path) => {
+    if (path === pageTextPath) return Response.json({ page_number: 2, text: sourceText });
+    if (path === previewPath) return new Response('plain raster', {
+      headers: { 'Content-Type': 'image/png', 'X-PDF-Highlight': 'unavailable' },
+    });
+    return Response.json({}, { status: 404 });
+  });
+  const createObjectURL = vi.fn(() => 'blob:plain-preview');
+  const revokeObjectURL = vi.fn();
+  vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL, revokeObjectURL }));
   const scrollIntoView = vi.fn();
   Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { value: scrollIntoView, configurable: true });
   try {
@@ -206,13 +216,16 @@ test('scrolls the exact saved passage into view on opening and reloading its lin
         const mark = await view.findByText('<b>evidence</b>', { selector: 'mark', exact: true });
         expect(mark.parentElement?.textContent).toBe(sourceText);
         expect(view.container.querySelector('b')).toBeNull();
-        expect(view.getByRole('img', { name: 'Original PDF page 2' }))
-          .toHaveAttribute('src', `/api${sourcePath}/preview`);
+        expect(await view.findByRole('img', { name: 'Original PDF page 2' }))
+          .toHaveAttribute('src', 'blob:plain-preview');
+        expect(view.getByText('PDF highlight unavailable.')).toBeInTheDocument();
         await waitFor(() => expect(scrollIntoView.mock.contexts).toContain(mark));
         view.unmount();
       }
     }, { scenario: 'highlighted-page-text' });
-    expect(fetchDocument).toHaveBeenCalledTimes(2);
+    expect(fetchDocument.mock.calls.filter(([path]) => path === pageTextPath)).toHaveLength(2);
+    expect(fetchDocument.mock.calls.filter(([path]) => path === previewPath)).toHaveLength(2);
+    expect(revokeObjectURL).toHaveBeenCalledTimes(2);
     expect(scrollIntoView).toHaveBeenCalledTimes(2);
     expectNoDiagnostics(artifact);
   } finally {
@@ -227,6 +240,24 @@ test.each(['', '?start=7', '?start=7&end=99', '?start=7&end=7', '?start=-1&end=2
   const content = await view.findByText(/^😀 head/, { selector: 'pre' });
   expect(content.textContent).toBe(sourceText);
   expect(view.container.querySelector('mark')).toBeNull();
+});
+
+test.each([true, false])('reports a failed ranged preview when text availability is %s', async (textAvailable) => {
+  stubApi((path) => path === pageTextPath && textAvailable
+    ? Response.json({ page_number: 2, text: sourceText })
+    : Response.json({}, { status: 503 }));
+  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { value: vi.fn(), configurable: true });
+  try {
+    const view = renderApp(`${sourcePath}?start=7&end=22`);
+    expect(await view.findByText('Page preview unavailable.')).toHaveAttribute('role', 'alert');
+    if (textAvailable) {
+      expect(view.getByText('<b>evidence</b>', { selector: 'mark', exact: true })).toBeInTheDocument();
+    } else {
+      expect(view.getByText('Page text unavailable.')).toHaveAttribute('role', 'alert');
+    }
+  } finally {
+    Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+  }
 });
 
 test('reports a deleted source as unavailable', async () => {

@@ -1,6 +1,7 @@
 import subprocess
 import sys
 from contextlib import redirect_stdout
+from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
 from struct import unpack_from
@@ -22,20 +23,38 @@ _PNG_RGB8 = b"\x08\x02\0\0\0"
 _preview_slot = Lock()
 
 
+@dataclass(frozen=True)
+class PdfPageHighlight:
+    start: int
+    end: int
+    text_digest: str
+
+
+@dataclass(frozen=True)
+class PdfPreview:
+    png: bytes
+    highlight_applied: bool | None = None
+
+
 def run_pdf_preview(
     data: bytes,
     *,
     page_number: int,
     max_upload_bytes: int,
     timeout_seconds: float,
-) -> bytes:
+    highlight: PdfPageHighlight | None = None,
+) -> PdfPreview:
     if not _preview_slot.acquire(blocking=False):
         raise PdfRunnerUnavailable("PDF preview is busy.")
 
     try:
+        args = (*_COMMAND, str(page_number), str(max_upload_bytes))
+        if highlight is not None:
+            args += (str(highlight.start), str(highlight.end), highlight.text_digest)
+
         with TemporaryFile() as output:
             subprocess.run(
-                (*_COMMAND, str(page_number), str(max_upload_bytes)),
+                args,
                 cwd=_WORKING_DIR,
                 input=data,
                 stdout=output,
@@ -47,10 +66,16 @@ def run_pdf_preview(
                 else 0,
             )
             output.seek(0)
+            applied = None
+            if highlight is not None:
+                status = output.read(1)
+                if status not in (b"+", b"-"):
+                    raise PdfRunnerError("Invalid PDF preview highlight result.")
+                applied = status == b"+"
             png = output.read(_MAX_PNG_BYTES + 1)
         if len(png) > _MAX_PNG_BYTES or not _is_preview_png(png):
             raise PdfRunnerError("Invalid PDF preview output.")
-        return png
+        return PdfPreview(png, applied)
     except subprocess.TimeoutExpired as exc:
         raise PdfRunnerUnavailable("PDF preview timed out.") from exc
     except (subprocess.CalledProcessError, OSError) as exc:
@@ -116,7 +141,9 @@ def _has_valid_scanlines(compressed: bytearray, width: int, height: int) -> bool
     )
 
 
-def _render_page(data: bytes, page_number: int) -> bytes:
+def _render_page(
+    data: bytes, page_number: int, highlight: PdfPageHighlight | None
+) -> PdfPreview:
     import pymupdf
 
     if not data.startswith(b"%PDF-"):
@@ -144,22 +171,38 @@ def _render_page(data: bytes, page_number: int) -> bytes:
             and 0 < raster.height <= _MAX_RASTER_SIDE
         ):
             raise PdfRunnerError("Invalid preview geometry.")
+        applied = None
+        if highlight is not None:
+            from pdf_highlight import mark_pdf_page
+
+            applied = mark_pdf_page(
+                page,
+                start=highlight.start,
+                end=highlight.end,
+                text_digest=highlight.text_digest,
+            )
         png = page.get_pixmap(
             matrix=matrix, colorspace=pymupdf.csRGB, alpha=False
         ).tobytes("png")
         if len(png) > _MAX_PNG_BYTES:
             raise PdfRunnerError("PDF preview exceeds the output limit.")
-        return png
+        return PdfPreview(png, applied)
 
 
 def _main() -> None:
-    page_number, max_upload_bytes = map(int, sys.argv[1:])
+    page_number, max_upload_bytes = map(int, sys.argv[1:3])
+    highlight = None
+    if sys.argv[3:]:
+        start, end, text_digest = sys.argv[3:]
+        highlight = PdfPageHighlight(int(start), int(end), text_digest)
     data = sys.stdin.buffer.read(max_upload_bytes + 1)
     if len(data) > max_upload_bytes:
         raise PdfRunnerError("Original PDF exceeds the input limit.")
     with redirect_stdout(sys.stderr):
-        png = _render_page(data, page_number)
-    sys.stdout.buffer.write(png)
+        preview = _render_page(data, page_number, highlight)
+    if preview.highlight_applied is not None:
+        sys.stdout.buffer.write(b"+" if preview.highlight_applied else b"-")
+    sys.stdout.buffer.write(preview.png)
 
 
 if __name__ == "__main__":
