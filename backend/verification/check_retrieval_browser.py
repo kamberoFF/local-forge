@@ -20,7 +20,7 @@ def get_source(page, question, filename, number, path):
     page.get_by_role("button", name="Ask documents", exact=True).click()
     citation = (
         page.get_by_role("region", name="Answer")
-        .get_by_role("link", name=f"{filename} · Page {number}", exact=True)
+        .get_by_role("link", name=f"[1] {filename} · Page {number}", exact=True)
         .first
     )
     expect(citation).to_be_visible(timeout=180_000)

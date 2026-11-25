@@ -138,7 +138,9 @@ def test_preview_marks_the_selected_occurrence_across_lines_in_raster_space(
     start = text.rindex("Repeat") + 2
     end = text.index(" line") + 2
     with TestClient(app) as client:
-        marked = client.get(f"{path}/preview", params={"start": start, "end": end})
+        marked = client.get(
+            f"{path}/preview", params={"start": f"{start:016}", "end": f"{end:016}"}
+        )
         plain = client.get(f"{path}/preview")
 
     assert marked.status_code == 200
@@ -214,7 +216,10 @@ def test_valid_preview_range_with_overlapping_words_keeps_the_plain_raster(
         "?start=+0&end=4",
         "?start=0.0&end=4",
         "?start=٠&end=4",
+        "?start=00000000000000000&end=4",
+        "?start=0&end=00000000000000004",
         "?start=0&start=1&end=4",
+        "?start=0&end=9007199254740992",
         "?start=0&end=999999999999999999",
         "?start=0&end=9",
     ],

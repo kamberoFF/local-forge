@@ -6,12 +6,15 @@ import { createEffect, createMemo, createSignal, onSettled, Show } from 'solid-j
 import { DocumentApiError, getPagePreviewUrl, getPageText, getRangedPagePreview, parseDocumentPage } from '../../../../features/documents/api';
 import type { DocumentPageReference, PageRange } from '../../../../features/documents/api';
 
+const rangeOffset = /^[0-9]{1,16}$/;
+
 function parseRange(search: string): PageRange | undefined {
   const query = new URLSearchParams(search);
   const [startValue, extraStart] = query.getAll('start');
   const [endValue, extraEnd] = query.getAll('end');
   if (extraStart !== undefined || extraEnd !== undefined ||
-    !startValue || !endValue || !/^\d+$/.test(startValue) || !/^\d+$/.test(endValue)) return;
+    startValue === undefined || endValue === undefined ||
+    !rangeOffset.test(startValue) || !rangeOffset.test(endValue)) return;
   const start = Number(startValue);
   const end = Number(endValue);
   if (Number.isSafeInteger(start) && Number.isSafeInteger(end) && start < end) {
