@@ -24,6 +24,29 @@ The Neptune question returned only `insufficient_evidence`. The previous whole-c
 
 The archived Terrapin paraphrase answered and cited its expected source in 3 of 3 interleaved runs on the 10,000-chunk snapshot. On the 10,005-chunk corpus, all three runs abstained. The expected chunk ranked second in both cases. The supplemental PDF entered at rank three in the augmented corpus and changed the passages passed to the same model. The augmented timing run also recorded 12 abstentions for this answerable question across functional, warm, and cold trials. [Interleaved corpus comparison](retrieval-baseline/citation-paraphrase-corpus-comparison.jsonl), [augmented timing samples](retrieval-baseline/citation-augmented-latency.jsonl)
 
+## Chunking revision comparison
+
+The upload API and both workers processed the same three-page PDF in two isolated runs. The PDF SHA-256 was `2a80bd4163ab8cfb1b613a7d2440c3abfefa7c9e10266bb2b46f7d1afea7060a`. The saved text hashes matched on every page. Ollama 0.40.16 used the same EmbeddingGemma and Qwen3 model configuration in both runs.
+
+| Page | Revision 1 chunks | Revision 2 chunks |
+| --- | --- | --- |
+| 1 | `[0, 762)`, `[762, 988)` | `[0, 721)`, `[725, 988)` |
+| 2 (blank) | 0 | 0 |
+| 3 | `[0, 725)`, `[725, 1142)` | `[0, 48)`, `[52, 804)`, `[805, 1142)` |
+| Total | 4 | 5 |
+
+Revision 1 split the valve instruction `[725, 805)` at offset 762. Its answer cited the first fragment, so the citation and highlight both missed the full instruction. Revision 2 kept the instruction in one chunk at retrieval rank 1. The streamed citation highlighted exactly `[725, 805)`.
+
+For the Bulgarian cabinet question, both revisions ranked the expected passage first and highlighted exactly `[0, 48)`. Revision 2 used a full-chunk fallback because that chunk contained only the cabinet sentence. In that run Qwen3 also cited four other passages. The comparison covers two questions on one synthetic PDF.
+
+A read-only check on the separate 10,000-chunk snapshot applied revision 2 to the saved text of all 52 PDFs. Every PDF kept its original chunk count. The current Ask endpoint searched the published revision 1 chunks in that snapshot. All four answerable archive questions cited their expected sources. The Neptune question returned `insufficient_evidence`.
+
+Use the [isolated stack setup](indexing-verification.md#start-an-isolated-stack) and run the boundary test from `backend/` with `DOCUMENTS_RUN_INDEX_END_TO_END=1`. The test prints the saved page hashes, published ranges, retrieval ranks, and citation coverage. To repeat the baseline, set `INDEX_VERIFICATION_REVISION_ONE_BACKEND` to the `backend/` directory of a checkout at `e768343` before running the same command.
+
+```powershell
+uv run --locked --env-file ../integration.env pytest -q -s tests/test_indexing_end_to_end.py::test_boundary_pdf_indexing_and_ask
+```
+
 ## Latency measurement
 
 The November 25, 2026 comparison used the original 10,000-chunk snapshot and the same host for both runs. The prior API ran at `305a4f2`. All 52 archived original PDF hashes matched the fixture. Each run rotated the identifier, Terrapin paraphrase, and Bulgarian questions through 30 serial warm trials. A cold trial preceded each block of 10. Cold means both Ollama models had unloaded. PostgreSQL, MinIO, filesystem caches, and the GPU driver stayed warm. [Original fixture and procedure](retrieval-verification.md), [prior same-host samples](retrieval-baseline/citation-prior-latency.jsonl), [highlighted samples](retrieval-baseline/citation-highlighted-latency.jsonl)

@@ -1,12 +1,16 @@
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from uuid import UUID, uuid5
 
 from document_models import ExtractedDocument
+from document_text_boundaries import LIST_START, PARAGRAPH_BREAK, SENTENCE_END
 
-CHUNKING_REVISION = 1
+CHUNKING_REVISION = 2
 MAX_CHUNK_BYTES = 768
 _CHUNK_NAMESPACE = UUID("735d6c22-f6c5-4e3b-887a-5a29a5b2739d")
+_LINE_BREAK = re.compile(r"\r?\n")
+_WHITESPACE = re.compile(r"\s+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,17 +34,13 @@ def chunk_document(document: ExtractedDocument) -> list[DocumentChunk]:
     for page in document.pages:
         text = page.text.replace("\x00", "\ufffd")
         for start, end in _page_windows(text):
-            chunk_text = text[start:end]
-            if chunk_text.isspace():
-                continue
-
             name = f"{CHUNKING_REVISION}:{document.document_id}:{page.page_number}:{start}:{end}"
             chunks.append(
                 DocumentChunk(
                     chunk_id=uuid5(_CHUNK_NAMESPACE, name),
                     document_id=document.document_id,
                     page_number=page.page_number,
-                    text=chunk_text,
+                    text=text[start:end],
                     start=start,
                     end=end,
                 )
@@ -49,24 +49,59 @@ def chunk_document(document: ExtractedDocument) -> list[DocumentChunk]:
 
 
 def _page_windows(text: str) -> Iterator[tuple[int, int]]:
+    text = text.rstrip()
     start = 0
     while start < len(text):
+        while text[start].isspace():
+            start += 1
+
         end = start
         byte_count = 0
-        whitespace_end = start
-        whitespace_bytes = 0
         while end < len(text):
-            character = text[end]
-            next_byte_count = byte_count + len(character.encode("utf-8"))
-            if next_byte_count > MAX_CHUNK_BYTES:
+            byte_count += len(text[end].encode("utf-8"))
+            if byte_count > MAX_CHUNK_BYTES:
                 break
-            byte_count = next_byte_count
             end += 1
-            if character.isspace():
-                whitespace_end = end
-                whitespace_bytes = byte_count
 
-        if end < len(text) and whitespace_bytes * 2 >= byte_count:
-            end = whitespace_end
-        yield start, end
+        if end < len(text):
+            end = _preferred_end(text, start, end)
+        yield start, start + len(text[start:end].rstrip())
         start = end
+
+
+def _preferred_end(text: str, start: int, limit: int) -> int:
+    # Inspect the separator starting at the byte limit, including a CRLF pair.
+    lookahead = limit + 2
+    for pattern in (PARAGRAPH_BREAK, _LINE_BREAK):
+        boundary = max(
+            (
+                match.start()
+                for match in pattern.finditer(text, start, lookahead)
+                if match.start() <= limit
+            ),
+            default=start,
+        )
+        if boundary > start:
+            return boundary
+
+    marker = LIST_START.match(text, start, lookahead)
+    body_start = marker.end() if marker else start
+    sentence_end = max(
+        (
+            match.end()
+            for match in SENTENCE_END.finditer(text, body_start, lookahead)
+            if match.end() <= limit
+        ),
+        default=start,
+    )
+    if sentence_end > start:
+        return sentence_end
+
+    return max(
+        (
+            match.start()
+            for match in _WHITESPACE.finditer(text, start, lookahead)
+            if match.start() <= limit
+        ),
+        default=limit,
+    )

@@ -2,6 +2,13 @@ import re
 import unicodedata
 from collections.abc import Iterator
 
+from document_text_boundaries import (
+    LIST_PREFIX,
+    LIST_START,
+    PARAGRAPH_BREAK,
+    SENTENCE_END,
+)
+
 _WORDS = re.compile(r"[^\W_]+(?:[-‐‑][^\W_]+)*")
 _STOP_WORDS = frozenset(
     """
@@ -12,10 +19,7 @@ _STOP_WORDS = frozenset(
     ли на над от по под при са се със с това че
     """.split()
 )
-_SENTENCE_END = re.compile(r"""[.!?…]+["'”’»)]*(?=\s|$)""")
-_LIST_PREFIX = r"[^\S\r\n]*(?:[-*+•◦●○▪‣–—]|\d{1,3}[.)]|\(\d{1,3}\))[^\S\r\n]+"
-_LIST_START = re.compile(_LIST_PREFIX)
-_BLOCK_BREAK = re.compile(rf"\r?\n(?:[^\S\r\n]*\r?\n)+|\r?\n(?={_LIST_PREFIX})")
+_BLOCK_BREAK = re.compile(rf"{PARAGRAPH_BREAK.pattern}|\r?\n(?={LIST_PREFIX})")
 
 
 def _terms(text: str) -> list[str]:
@@ -26,13 +30,13 @@ def _terms(text: str) -> list[str]:
 def _block_sentences(
     text: str, start: int, end: int
 ) -> Iterator[tuple[int, int, bool]]:
-    marker = _LIST_START.match(text, start, end)
+    marker = LIST_START.match(text, start, end)
     body_start = marker.end() if marker else start
-    for boundary in _SENTENCE_END.finditer(text, body_start, end):
+    for boundary in SENTENCE_END.finditer(text, body_start, end):
         yield start, boundary.end(), True
         start = boundary.end()
     if start < end:
-        # Revision 1 chunks can end in the middle of a wrapped sentence.
+        # A chunk can end in the middle of a wrapped sentence.
         yield start, end, end < len(text)
 
 
@@ -56,7 +60,7 @@ def select_highlight(question: str, text: str) -> tuple[int, int] | None:
     best_range = None
     for start, end, closed in _sentences(text):
         sentence = text[start:end]
-        words = _terms(_LIST_START.sub("", sentence, count=1))
+        words = _terms(LIST_START.sub("", sentence, count=1))
         overlap = len(question_words.intersection(words))
         if overlap < 2:
             continue
