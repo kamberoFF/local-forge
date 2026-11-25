@@ -161,7 +161,7 @@ export default function Ask() {
                         {(citation) => (
                           <li class="min-w-0">
                             <a
-                              href={`${paths.documents(citation.documentId).pages(citation.pageNumber)}?start=${citation.startOffset}&end=${citation.endOffset}`}
+                              href={`${paths.documents(citation.documentId).pages(citation.pageNumber)}?start=${citation.displayRange.start}&end=${citation.displayRange.end}`}
                               target="_blank"
                               rel="noopener"
                               aria-label={`${citation.filename || 'Uploaded PDF'} · Page ${citation.pageNumber}`}

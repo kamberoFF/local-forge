@@ -81,6 +81,17 @@ Final retrieval ranks come from a separate call to the retrieval service that ha
 
 The whole-chunk baseline used `ee38f99` on 2026-11-24 with 53 PDFs and 10,005 revision-1 chunks. All five answerable prompts returned the expected range at rank one and cited it. All five highlights covered it with a full-chunk fallback, with zero exact matches and zero wrong lines. The unanswerable question returned `insufficient_evidence` without a paragraph or citation. The raw baseline includes the pinned model digests, fixture hash, expected intervals, final ranks, and streamed citations. [Whole-chunk baseline samples](retrieval-baseline/citation-whole-chunk.jsonl)
 
+The 2026-11-25 sentence-selection run used the same fixture, revision-1 chunk count, and model digests. Each answerable prompt still retrieved the expected passage at rank one and cited it. The unanswerable prompt returned `insufficient_evidence` without a paragraph or citation. [Sentence-selection samples](retrieval-baseline/citation-sentence-selection.jsonl)
+
+| Expected-range metric | Whole-chunk baseline | Sentence selection |
+| --- | ---: | ---: |
+| Highlights that cover the expected range | 5/5 | 5/5 |
+| Exact highlight matches | 0/5 | 5/5 |
+| Full-chunk fallbacks | 5 | 0 |
+| Wrong-line highlights | 0 | 0 |
+
+The selector requires at least two distinct matching terms and uses shared adjacent terms to break equal word counts. Weak or tied matches and incomplete trailing sentences fall back to the full chunk. Focused Ask tests cover those fallbacks, paragraph and list boundaries, and the exact range of a wrapped sentence.
+
 ## Check the browser workflow
 
 From `frontend/`, install the locked dependencies and start Vite with the dedicated API as its proxy target.

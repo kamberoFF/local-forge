@@ -81,6 +81,7 @@ afterEach(() => {
 });
 
 test('renders each complete cited paragraph during streaming and keeps labels inert', async () => {
+  const narrowed = { ...citation, highlight_start_offset: 6, highlight_end_offset: 21 };
   const stream = answerStream();
   const fetchDocument = stubApi(() => stream.response);
   const view = renderApp();
@@ -93,7 +94,7 @@ test('renders each complete cited paragraph during streaming and keeps labels in
         body: JSON.stringify({ question: 'When does the café open?' }),
       }));
 
-      const bytes = new TextEncoder().encode(`${JSON.stringify(paragraph)}\n`);
+      const bytes = new TextEncoder().encode(`${JSON.stringify({ ...paragraph, citations: [narrowed] })}\n`);
       const split = bytes.indexOf(0xc3) + 1;
       await stream.writeBytes(bytes.slice(0, split));
       expect(view.queryByText(paragraph.text)).toBeNull();
@@ -102,9 +103,12 @@ test('renders each complete cited paragraph during streaming and keeps labels in
       expect(await view.findByText(paragraph.text)).toBeInTheDocument();
       const link = view.getByRole('link', { name: `${citation.filename} · Page 2` });
       expect(link).toHaveTextContent('[1]');
-      expect(link).toHaveAttribute('href', `/documents/${documentId}/pages/2?start=0&end=40`);
+      expect(link).toHaveAttribute('href', `/documents/${documentId}/pages/2?start=6&end=21`);
       expect(link).toHaveAttribute('target', '_blank');
-      await stream.write(nextParagraph);
+      await stream.write({ ...nextParagraph, citations: [
+        { ...nextParagraph.citations[0], highlight_start_offset: -1, highlight_end_offset: 20 },
+        { ...nextParagraph.citations[1], ...narrowed },
+      ] });
       expect(await view.findByText(nextParagraph.text)).toBeInTheDocument();
       const newSource = view.getByRole('link', { name: 'Uploaded PDF · Page 3' });
       expect(newSource).toHaveTextContent('[2]');
@@ -114,7 +118,7 @@ test('renders each complete cited paragraph during streaming and keeps labels in
       expect(repeatedLinks).toHaveLength(2);
       for (const repeatedLink of repeatedLinks) {
         expect(repeatedLink).toHaveTextContent('[1]');
-        expect(repeatedLink).toHaveAttribute('href', `/documents/${documentId}/pages/2?start=0&end=40`);
+        expect(repeatedLink).toHaveAttribute('href', `/documents/${documentId}/pages/2?start=6&end=21`);
       }
       expect(view.queryByRole('link', { name: 'Link' })).toBeNull();
       expect(view.queryByRole('img')).toBeNull();

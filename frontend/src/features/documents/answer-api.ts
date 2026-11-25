@@ -4,8 +4,7 @@ import type { DocumentPageReference } from './api';
 type Citation = DocumentPageReference & {
   chunkId: string;
   filename: string | null;
-  startOffset: number;
-  endOffset: number;
+  displayRange: { start: number; end: number };
 };
 
 export type AnswerParagraph = {
@@ -41,12 +40,19 @@ function parseCitation(value: unknown): Citation {
   ) {
     const page = parseDocumentPage(value.document_id, value.page_number);
     if (page) {
+      const start = 'highlight_start_offset' in value ? value.highlight_start_offset : undefined;
+      const end = 'highlight_end_offset' in value ? value.highlight_end_offset : undefined;
+      const displayRange =
+        typeof start === 'number' && Number.isSafeInteger(start) &&
+        typeof end === 'number' && Number.isSafeInteger(end) &&
+        start >= value.start_offset && start < end && end <= value.end_offset
+          ? { start, end }
+          : { start: value.start_offset, end: value.end_offset };
       return {
         ...page,
         chunkId: value.chunk_id,
         filename: value.filename,
-        startOffset: value.start_offset,
-        endOffset: value.end_offset,
+        displayRange,
       };
     }
   }

@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from starlette.types import Receive, Scope, Send
 
+from citation_highlights import select_highlight
 from document_retrieval import DocumentRetrieval, RetrievalError, RetrievedChunk
 from document_settings import DatabaseSettings
 from ndjson import NdjsonLimitError, bounded_records
@@ -93,7 +94,7 @@ class _Answer:
                 if not text or "\0" in text or not result.sources:
                     raise OllamaError
                 citations = [
-                    _citation(self.sources[label])
+                    _citation(self.sources[label], self.question)
                     for label in dict.fromkeys(result.sources)
                 ]
                 has_paragraph = True
@@ -113,8 +114,8 @@ class _Answer:
             yield _STREAM_ERROR
 
 
-def _citation(chunk: RetrievedChunk) -> dict[str, str | int | None]:
-    return {
+def _citation(chunk: RetrievedChunk, question: str) -> dict[str, str | int | None]:
+    citation: dict[str, str | int | None] = {
         "chunk_id": str(chunk.chunk_id),
         "document_id": str(chunk.document_id),
         "filename": chunk.filename,
@@ -122,6 +123,13 @@ def _citation(chunk: RetrievedChunk) -> dict[str, str | int | None]:
         "start_offset": chunk.start_offset,
         "end_offset": chunk.end_offset,
     }
+    if chunk.end_offset - chunk.start_offset == len(chunk.text):
+        highlight = select_highlight(question, chunk.text)
+        if highlight is not None:
+            start, end = highlight
+            citation["highlight_start_offset"] = chunk.start_offset + start
+            citation["highlight_end_offset"] = chunk.start_offset + end
+    return citation
 
 
 class _AnswerResponse(StreamingResponse):
