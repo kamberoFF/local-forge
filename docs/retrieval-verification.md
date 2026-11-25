@@ -66,6 +66,32 @@ uv run --locked python -m verification.summarize_retrieval "$retrievalOutput/sam
 
 The fixture pairs four nonblank source pages with 9,996 distractor pages. The generator rotates through 21 subjects and 12 actions in 50 numbered field journals. The archive handbook has a blank page between the identifier and Bulgarian passage. The Terrapin guide has the hatchling passage and an instruction-like passage that names an external URL. [Fixture generator and question strings](../backend/verification/retrieval_fixture.py)
 
+## Measure candidate recall
+
+From `backend/`, run the candidate replay against the standalone 10,000-chunk corpus before adding the supplemental citation PDF. Keep both workers stopped so the corpus stays fixed. The replay uses PostgreSQL and the pinned local embedding model.
+
+```powershell
+uv run --locked --env-file ../retrieval.env python -m verification.measure_candidate_recall "$retrievalOutput/manifest.json" "$retrievalOutput/candidate-recall.jsonl"
+```
+
+For each prompt, the replay uses one question embedding and captures the production keyword and vector candidate lists, full reciprocal rank fusion order, and five returned chunks in one read-only `REPEATABLE READ` transaction. Each branch returns up to 20 candidates and fusion uses `k=60`. The expected chunk must match the manifest document, page, and full authored source text apart from whitespace. The output records the expected chunk's offsets and ranks, all ordered chunk IDs, the corpus and model versions, and the manifest hash. [Replay and question strings](../backend/verification/measure_candidate_recall.py)
+
+### Recorded candidate recall
+
+On 2026-11-25, four serial replays against the archived 52 PDFs and 10,000 revision-1 chunks returned identical candidate orders. The stack used PostgreSQL 17.12, pgvector 0.8.7, Ollama 0.40.16, and the pinned `embeddinggemma:300m` model. All 56 queries completed. The one unanswerable control per run has no expected source and sits outside the recall denominator. The results describe this synthetic query set. [Raw candidate ranks and model digest](retrieval-baseline/citation-candidate-recall.jsonl) [Archived fixture manifest](retrieval-baseline/manifest.json)
+
+| Answerable query set | Keyword pool | Vector pool | Either pool | Fused top five | Below cutoff |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original controls | 4/4 | 0/4 | 4/4 | 4/4 | 0 |
+| Documented terrapin miss | 0/1 | 0/1 | 0/1 | 0/1 | 0 |
+| Added English paraphrases | 3/4 | 0/4 | 3/4 | 3/4 | 0 |
+| Added Bulgarian paraphrases | 1/4 | 0/4 | 1/4 | 1/4 | 0 |
+| All answerable prompts | 8/13 | 0/13 | 8/13 (61.5%) | 8/13 (61.5%) | 0 |
+
+Both pools missed "How should staff keep newborn turtles warm right after they arrive?" again. Four other prompts missed both pools, including the Bulgarian translation about the hatchlings and both rewordings of the Bulgarian cabinet question. The eight passages that entered the pool reached fused rank one or two.
+
+The next investment is candidate recall because reordering these pools could have recovered zero of the five missing passages. The historical exact cosine result for the terrapin question makes approximate vector search a concrete starting point for the next recall evaluation. [Earlier terrapin investigation](#recorded-source-checks)
+
 ## Measure citation ranges
 
 Run both workers to add the five citation pages to the 10,000-chunk benchmark corpus. If you stopped them after publishing the benchmark, restart them before uploading the supplemental fixture. From `backend/`, run both commands against the same isolated stack.

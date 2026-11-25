@@ -256,6 +256,30 @@ def test_tied_branch_winners_break_tie_by_chunk_id(retrieval_database):
     ]
 
 
+def test_candidate_capture_includes_pool_hits_below_the_search_cutoff(
+    retrieval_database,
+):
+    _, (lexical_only,) = _save_source(retrieval_database, ("RX55",), _vector(-1.0, 0.0))
+    _save_source(
+        retrieval_database,
+        tuple(f"RX55 entry {number}" for number in range(10))
+        + tuple(f"Other entry {number}" for number in range(10)),
+        _vector(1.0, 0.0),
+    )
+    retrieval = _retrieval_without_ollama()
+    question = "RX55"
+    vector = _vector(1.0, 0.0)
+    digest = EMBEDDING_SETTINGS.expected_digest
+
+    ranks, chunks = retrieval.search_embedded_with_candidates(question, vector, digest)
+
+    assert lexical_only.chunk_id in ranks.lexical
+    assert lexical_only.chunk_id not in ranks.vector
+    assert lexical_only.chunk_id in ranks.fused[5:]
+    assert tuple(chunk.chunk_id for chunk in chunks) == ranks.fused[:5]
+    assert retrieval.search_embedded(question, vector, digest) == chunks
+
+
 def test_only_published_chunks_reach_either_branch(retrieval_database):
     _save_source(retrieval_database, ("   ",), _vector(1.0, 0.0))
     _save_source(retrieval_database, ("RX55",), _vector(1.0, 0.0), job_status="pending")
