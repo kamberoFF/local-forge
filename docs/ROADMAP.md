@@ -7,7 +7,7 @@
 - Bounded PDF extraction. The original synchronous extraction endpoint uses an isolated PyMuPDF subprocess. It preserves PDF metadata and page numbers and enforces upload, page, output, and execution limits.
 - Durable asynchronous PDF processing. MinIO stores originals, RabbitMQ delivers jobs, and PostgreSQL records progress and results. SolidJS displays processing status. See the design and verification below.
 - Document collection and recovery. The Documents page lists saved uploads and lets an operator inspect and replay a failure. A read-only audit reports stored originals with no matching document row.
-- Page-aware chunking and indexing. The indexing worker saves deterministic page chunks, local embeddings, and source coordinates. Operators can check status and retry failed jobs from the CLI.
+- Page-aware chunking and indexing. The indexing worker saves deterministic page chunks, local embeddings, and source coordinates. Operators can check status, retry failed jobs, and rebuild an older document index from the CLI.
 - Retrieval and cited answers. Hybrid retrieval ranks indexed chunks, Ollama streams grounded answers, and citations open the original PDF page.
 - Operational visibility. Committed extraction transitions produce JSON lifecycle records. Optional OpenTelemetry and Prometheus metrics show ingestion latency, retries, and backlog freshness.
 - Document deletion. Documents removes a confirmed upload from the collection and future answers. The extraction worker removes the original from MinIO and retries interrupted cleanup. See the [verified milestone and baseline](document-deletion-verification.md).
@@ -56,6 +56,8 @@ See [retrieval verification and measurements](retrieval-verification.md) for the
 - Verified the `vector(768)` column, cosine HNSW index, and GIN index using the `simple` text search configuration. Both query forms returned the expected chunk ID and page offsets, and PostgreSQL used the corresponding indexes with sequential scans disabled for the small fixture set.
 - Stopped Ollama and confirmed a new upload completed extraction while indexing exhausted three attempts. The CLI scheduled a retry with RabbitMQ stopped. The indexing worker processed that retry after RabbitMQ restarted, and the extraction stayed readable throughout.
 - Killed the indexing worker during a blocked PostgreSQL chunk write and terminated its identified database session before releasing the test lock. No partial chunk set became visible. After the lease expired, the store rejected the stale publication and a new dispatch indexed the complete document. Stale and duplicate RabbitMQ deliveries preserved the published rows and attempt count.
+- Rebuilt a revision 1 PDF into five revision 2 chunks. The selected PDF disappeared from new answers while its saved extraction, original, and existing range link stayed readable. The second PDF stayed searchable. Repeated requests during a RabbitMQ outage converged on one job. A failure-token retry and an interrupted rebuild both recovered through the existing worker.
+- Verified three deletion races on PostgreSQL with observed lock waits. Deletion succeeded before and after rebuild scheduling, and while a replacement publication was blocked. Late RabbitMQ deliveries left the deleted document and index absent.
 
 See the [verification and baseline](indexing-verification.md) for the reproduction steps and local measurements.
 

@@ -17,7 +17,7 @@ docker compose @verifyCompose up -d --wait postgres-pgvector
 docker compose @verifyCompose exec -T rabbitmq sh -c 'rabbitmqctl add_vhost index-verify && rabbitmqctl set_permissions -p index-verify "$RABBITMQ_DEFAULT_USER" ".*" ".*" ".*"'
 ```
 
-Run a dedicated local Ollama server with `OLLAMA_NO_CLOUD=1` and install `embeddinggemma:300m`. For a GPU baseline, run [Ollama on Windows](https://docs.ollama.com/windows) with your GPU enabled. For the functional checks, you can also run `docker compose @verifyCompose up -d --wait ollama-inference` and pull the model with `docker compose @verifyCompose exec ollama-inference ollama pull embeddinggemma:300m`.
+Run a dedicated local Ollama server with `OLLAMA_NO_CLOUD=1` and install `embeddinggemma:300m`. For the rebuild Ask checks, install the configured chat model and set `OLLAMA_BASE_URL` to the same server. For a GPU baseline, run [Ollama on Windows](https://docs.ollama.com/windows) with your GPU enabled. For the functional checks, you can also run `docker compose @verifyCompose up -d --wait ollama-inference` and pull the model with `docker compose @verifyCompose exec ollama-inference ollama pull embeddinggemma:300m`.
 
 For the outage test, provide a PowerShell script that accepts `stop` and `start` and controls only this Ollama instance. If it runs in a container, set `$env:INDEX_VERIFICATION_OLLAMA_CONTAINER = docker compose @verifyCompose ps -q ollama-inference` and use the script below. For a native server, use your launcher and the PID of the dedicated server.
 
@@ -33,6 +33,9 @@ Create a detached checkout of the pre-indexing worker, then point pytest at that
 $legacy = Join-Path $env:TEMP 'local-forge-pre-indexing'
 git worktree add --detach $legacy 6dcc2e0
 $env:INDEX_VERIFICATION_LEGACY_BACKEND = Join-Path $legacy 'backend'
+$revisionOne = Join-Path $env:TEMP 'local-forge-chunking-revision-one'
+git worktree add --detach $revisionOne e768343
+$env:INDEX_VERIFICATION_REVISION_ONE_BACKEND = Join-Path $revisionOne 'backend'
 $env:INDEX_VERIFICATION_RABBITMQ_CONTAINER = docker compose @verifyCompose ps -q rabbitmq
 $env:INDEX_VERIFICATION_OLLAMA_CONTROL = 'C:\path\to\control-test-ollama.ps1'
 $env:DOCUMENTS_RUN_INDEX_END_TO_END = '1'
@@ -43,6 +46,22 @@ uv run --locked --env-file ../integration.env pytest -q -s -W error::Deprecation
 ```
 
 Use `-k baseline` to run the six timing trials alone, or `-k 'not baseline'` to run only the functional checks. The timing trials print one JSON record per successful sample. The pytest summary reports failed samples, and each record includes its attempt count.
+
+## Verify per-document rebuild and deletion
+
+With the same isolated services and environment, run the focused rebuild checks from `backend/`.
+
+```powershell
+$env:DOCUMENTS_RUN_INDEX_CLI_INTEGRATION = '1'
+uv run --locked --env-file ../integration.env pytest -q -W error::DeprecationWarning tests/test_document_index_cli_integration.py
+uv run --locked --env-file ../integration.env pytest -q -W error::DeprecationWarning tests/test_indexing_end_to_end.py -k rebuild
+```
+
+The tests index generated PDFs with the revision 1 worker, then rebuild them with the current worker. The rebuild Ask check captures a revision 1 citation, stops RabbitMQ, and submits two rebuild requests. It follows the saved range while the document is absent from Ask, and asks for a fact from the second PDF. A worker with a mismatched model digest creates a terminal failure through real Ollama model verification. The test retries with the current failure token and follows the original page range after the replacement index publishes.
+
+The interruption check blocks PostgreSQL after the first replacement insert, kills the worker, and waits for its lease to expire. A new worker publishes a complete replacement set on the next attempt. The deletion checks observe PostgreSQL lock waits to prove overlap. They cover rebuild before deletion, deletion before rebuild, and replacement publication before deletion. After late RabbitMQ deliveries, each check reads the document, extraction, and page endpoints and verifies the deleted index is absent.
+
+On 2026-11-25, the five focused cases and all 20 PostgreSQL CLI cases passed against the isolated services. The Ask fixture replaced four revision 1 chunks with five revision 2 chunks. The old highlighted preview and original PDF matched their earlier bytes both during and after the rebuild. All three deletion races left zero chunks for the deleted document. Read-only counts after the run returned 10,000 and 10,005 chunks for the two preserved retrieval corpora.
 
 ## What the baseline measures
 
