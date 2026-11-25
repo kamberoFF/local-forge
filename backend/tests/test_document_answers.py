@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from functools import partial
 from typing import Any
 from uuid import UUID
@@ -203,6 +204,117 @@ def test_ask_streams_complete_paragraphs_with_server_citations(retrieval, upstre
         "question": "What is the storage limit?",
         "excerpts": [{"source": "S1", "text": _SOURCE.text}],
     }
+
+
+def test_ask_narrows_a_wrapped_sentence_and_preserves_synthesis_context(
+    retrieval, upstream
+):
+    requests, responses = upstream
+    before = "🚀 The storage temperature never exceeds 20 degrees.\n"
+    passage = "The storage limit does not exceed\n9 L on either floor."
+    text = before + passage + "\nThe basements share an access code."
+    source = replace(_SOURCE, text=text, end_offset=18 + len(text))
+    retrieval.chunks = (source,)
+    responses.append(
+        httpx.Response(
+            200, stream=_UpstreamStream([_ollama_record(_PARAGRAPH, done=True)])
+        )
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/documents/ask", json={"question": "What is the storage limit?"}
+        )
+
+    paragraph, done = map(json.loads, response.iter_lines())
+    start = 18 + len(before)
+    assert paragraph["citations"] == [
+        {
+            **_CITATION,
+            "end_offset": source.end_offset,
+            "highlight_start_offset": start,
+            "highlight_end_offset": start + len(passage),
+        }
+    ]
+    assert done == {"type": "done", "outcome": "answered"}
+    (request,) = requests
+    assert json.loads(json.loads(request.content)["messages"][1]["content"])[
+        "excerpts"
+    ] == [{"source": "S1", "text": text}]
+
+
+@pytest.mark.parametrize(
+    ("before", "passage", "after"),
+    [
+        (
+            "1. Check the storage temperatures\n",
+            "2. Label the storage limit\n   on both doors",
+            "\n3. Pin up the booking calendar",
+        ),
+        (
+            "Check the storage temperatures\r\n   \r\n",
+            "Label the storage limit\r\non both doors",
+            "\r\n\r\nPin up the booking calendar",
+        ),
+    ],
+    ids=["numbered-list", "blank-line-paragraphs"],
+)
+def test_ask_keeps_list_items_and_paragraphs_distinct(
+    retrieval, upstream, before, passage, after
+):
+    _, responses = upstream
+    text = before + passage + after
+    source = replace(_SOURCE, text=text, end_offset=18 + len(text))
+    retrieval.chunks = (source,)
+    responses.append(
+        httpx.Response(
+            200, stream=_UpstreamStream([_ollama_record(_PARAGRAPH, done=True)])
+        )
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/documents/ask", json={"question": "What is the storage limit?"}
+        )
+
+    paragraph, _ = map(json.loads, response.iter_lines())
+    (citation,) = paragraph["citations"]
+    start = 18 + len(before)
+    assert (citation["highlight_start_offset"], citation["highlight_end_offset"]) == (
+        start,
+        start + len(passage),
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Doors open at dawn. Staff share an access code.",
+        "Storage temperatures vary. The basements share an access code.",
+        "The storage limit is 9 L. The storage limit was once 12 L.",
+        "The storage temperature varies. The storage limit on both",
+    ],
+    ids=["absent", "weak", "ambiguous", "incomplete-sentence"],
+)
+def test_ask_falls_back_to_the_chunk_when_no_sentence_can_be_selected(
+    retrieval, upstream, text
+):
+    _, responses = upstream
+    source = replace(_SOURCE, text=text, end_offset=18 + len(text))
+    retrieval.chunks = (source,)
+    responses.append(
+        httpx.Response(
+            200, stream=_UpstreamStream([_ollama_record(_PARAGRAPH, done=True)])
+        )
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/documents/ask", json={"question": "What is the storage limit?"}
+        )
+
+    paragraph, _ = map(json.loads, response.iter_lines())
+    assert paragraph["citations"] == [{**_CITATION, "end_offset": source.end_offset}]
 
 
 def test_ask_streams_only_done_for_explicit_abstention(retrieval, upstream):
