@@ -15,7 +15,7 @@ export default defineConfig(({ mode }) => {
     plugins: [
       // `extensions` makes @solidjs/vite-plugin also compile the `?pick=` route
       // modules the fileRoutes plugin emits (their ids end in a query string).
-      solid({ start: true, extensions: ['.jsx', '.tsx'], diagnostics: true }), // add `ssr: true` for streaming SSR
+      solid({ start: true, extensions: ['.jsx', '.tsx'], diagnostics: true }),
       fileRoutes({ types: true }),
       tailwindcss(),
     ],
@@ -27,8 +27,6 @@ export default defineConfig(({ mode }) => {
       environment: 'jsdom',
       globals: false,
       setupFiles: ['./vitest-setup.ts'],
-      // if you have few tests, try commenting this
-      // out to improve performance:
       isolate: false,
     },
     build: {

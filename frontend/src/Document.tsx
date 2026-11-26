@@ -12,8 +12,7 @@ export default function Document(props: ParentProps) {
       <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <link rel="icon" href="/favicon.ico" />
-        <title>Solid App</title>
+        <title>Local Forge</title>
         <HydrationScript />
       </head>
       <body class="text-center font-sans">{props.children}</body>

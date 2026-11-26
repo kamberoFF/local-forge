@@ -1,7 +1,6 @@
 {
-  "name": "example-with-tailwindcss",
+  "name": "local-forge-frontend",
   "version": "0.0.0",
-  "description": "",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -33,8 +32,5 @@
     "@solidjs/router": "^2.0.0",
     "@solidjs/web": "^2.0.0",
     "solid-js": "^2.0.0"
-  },
-  "workspaces": [
-    "."
-  ]
+  }
 }
