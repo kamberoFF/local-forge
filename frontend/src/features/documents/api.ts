@@ -1,7 +1,19 @@
 export const documentsPath = '/api/documents';
-const documentIdPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const UPLOAD_TIMEOUT_MS = 180_000;
+
+export type UploadLimits = {
+  max_upload_bytes: number;
+  max_pages: number;
+};
+
+export type UploadProgress = {
+  loaded: number;
+  total: number | null;
+};
 
 type DocumentId = string & { readonly __brand: 'DocumentId' };
+export type UploadId = ReturnType<Crypto['randomUUID']>;
 type IndexFailureToken = string & { readonly __brand: 'IndexFailureToken' };
 
 export type IndexRetryRequest = { document_id: DocumentId; failure_token: IndexFailureToken };
@@ -43,12 +55,22 @@ export class DocumentApiError extends Error {
   }
 }
 
+export class UploadUncertainError extends Error {
+  constructor(message = 'The upload outcome is unknown.') {
+    super(message);
+  }
+}
+
 export function isDocumentId(value: string): value is DocumentId {
-  return documentIdPattern.test(value);
+  return uuidPattern.test(value);
+}
+
+export function isUploadId(value: string): value is UploadId {
+  return uuidPattern.test(value);
 }
 
 function isIndexFailureToken(value: string): value is IndexFailureToken {
-  return documentIdPattern.test(value);
+  return uuidPattern.test(value);
 }
 
 export type DocumentPageReference = {
@@ -198,7 +220,9 @@ async function requestResponse(
   return response;
 }
 
-async function request(path: string, init: RequestInit, signal: AbortSignal): Promise<unknown> {
+async function request(
+  path: string, init: RequestInit, signal: AbortSignal,
+): Promise<unknown> {
   const response = await requestResponse(path, init, signal);
   return response.json().catch(() => undefined);
 }
@@ -283,11 +307,141 @@ export async function retryIndex(retry: IndexRetryRequest, signal: AbortSignal) 
 
 export async function uploadPdf(
   file: File,
+  uploadId: UploadId,
   signal: AbortSignal,
-) {
+  onProgress: (progress: UploadProgress) => void,
+  onTransferComplete: () => void,
+): Promise<DocumentSummary> {
   const body = new FormData();
   body.append('file', file);
-  return parseAcceptance(await request(documentsPath, { method: 'POST', body }, signal));
+  body.append('upload_id', uploadId);
+
+  return new Promise<DocumentSummary>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+    const abort = () => xhr.abort();
+    const settle = (finish: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', abort);
+      xhr.upload.onprogress = null;
+      xhr.upload.onload = null;
+      xhr.onload = null;
+      xhr.onerror = null;
+      xhr.ontimeout = null;
+      xhr.onabort = null;
+      finish();
+    };
+
+    if (signal.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    signal.addEventListener('abort', abort, { once: true });
+
+    xhr.open('POST', documentsPath);
+    xhr.responseType = 'json';
+    xhr.timeout = UPLOAD_TIMEOUT_MS;
+    xhr.upload.onprogress = (event) => {
+      onProgress({
+        loaded: event.loaded,
+        total: event.lengthComputable ? event.total : null,
+      });
+    };
+    xhr.upload.onload = () => onTransferComplete();
+    xhr.onload = () => {
+      const value = parseResponseBody(xhr.response);
+      if (xhr.status === 202) {
+        try {
+          const accepted = parseSummary(value);
+          settle(() => resolve(accepted));
+        } catch (error) {
+          settle(() => reject(
+            new UploadUncertainError(
+              error instanceof Error ? error.message : undefined,
+            ),
+          ));
+        }
+        return;
+      }
+      if (xhr.status >= 400 && xhr.status < 500) {
+        settle(() => reject(new DocumentApiError(
+          responseDetail(value) ?? 'Document services are unavailable.',
+          xhr.status,
+        )));
+        return;
+      }
+      settle(() => reject(new UploadUncertainError()));
+    };
+    xhr.onerror = () => settle(() => reject(new UploadUncertainError()));
+    xhr.ontimeout = () => settle(() => reject(new UploadUncertainError()));
+    xhr.onabort = () => settle(() => reject(new DOMException('Aborted', 'AbortError')));
+    xhr.send(body);
+  });
+}
+
+function parseResponseBody(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+}
+
+function responseDetail(value: unknown): string | undefined {
+  if (
+    typeof value === 'object' && value !== null &&
+    'detail' in value && typeof value.detail === 'string'
+  ) return value.detail;
+}
+
+export type UploadStatus =
+  | { status: 'pending' }
+  | { status: 'accepted'; document_id: DocumentId }
+  | { status: 'absent' };
+
+export async function getUploadStatus(
+  uploadId: UploadId,
+  signal: AbortSignal,
+): Promise<UploadStatus> {
+  const value = await request(
+    `${documentsPath}/uploads/${encodeURIComponent(uploadId)}`,
+    { cache: 'no-store' },
+    signal,
+  );
+  if (typeof value === 'object' && value !== null && 'status' in value) {
+    if (value.status === 'pending' && Object.keys(value).length === 1) {
+      return { status: 'pending' };
+    }
+    if (value.status === 'absent' && Object.keys(value).length === 1) {
+      return { status: 'absent' };
+    }
+    if (
+      value.status === 'accepted' &&
+      'document_id' in value &&
+      typeof value.document_id === 'string' &&
+      isDocumentId(value.document_id) &&
+      Object.keys(value).length === 2
+    ) {
+      return { status: 'accepted', document_id: value.document_id };
+    }
+  }
+  throw new Error('The server returned an invalid upload status.');
+}
+
+export async function getUploadLimits(signal: AbortSignal): Promise<UploadLimits> {
+  const value = await request(`${documentsPath}/upload-limits`, { cache: 'no-store' }, signal);
+  if (
+    typeof value === 'object' && value !== null &&
+    'max_upload_bytes' in value && typeof value.max_upload_bytes === 'number' &&
+    Number.isSafeInteger(value.max_upload_bytes) && value.max_upload_bytes > 0 &&
+    'max_pages' in value && typeof value.max_pages === 'number' &&
+    Number.isSafeInteger(value.max_pages) && value.max_pages > 0
+  ) {
+    return { max_upload_bytes: value.max_upload_bytes, max_pages: value.max_pages };
+  }
+  throw new Error('The server returned invalid upload limits.');
 }
 
 export async function getStatus(

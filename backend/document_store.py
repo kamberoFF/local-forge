@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
@@ -14,7 +15,8 @@ from sqlalchemy import (
     tuple_,
     union_all,
 )
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
 
 from document_cursor import DocumentCursor
 from document_index_schema import PUBLISHED_CHUNKS, IndexJob, IndexStatus
@@ -33,12 +35,19 @@ from document_models import (
     PdfErrorCode,
     ProcessingError,
     ProcessingStatus,
+    UploadAttempt,
+    UploadAttemptAbsent,
+    UploadAttemptAccepted,
+    UploadAttemptPending,
 )
 from document_schema import (
     COLLECTION_ORDER,
     CONFIRMED_UPLOAD,
     DocumentCleanup,
     StoredDocument,
+)
+from document_schema import (
+    UploadAttempt as StoredUploadAttempt,
 )
 from document_settings import DatabaseSettings
 
@@ -61,11 +70,25 @@ class CleanupLease:
     token: UUID
 
 
+@dataclass(frozen=True)
+class UploadReservation:
+    document_id: UUID
+    summary: DocumentSummary | None = None
+
+
 class ReplayConflict(Exception):
     pass
 
 
 class DeletionConflict(Exception):
+    pass
+
+
+class UploadConflict(Exception):
+    pass
+
+
+class UploadClosed(Exception):
     pass
 
 
@@ -192,39 +215,127 @@ class DocumentStore:
         if self._lifecycle is not None:
             self._lifecycle.report(transition)
 
-    def reserve_upload(
-        self, document_id: UUID, filename: str | None, byte_size: int
-    ) -> None:
-        with self._sessions.begin() as session:
-            now = session.execute(select(func.clock_timestamp())).scalar_one()
-            dispatch_id = uuid4()
-            session.add(
-                StoredDocument(
-                    document_id=document_id,
-                    filename=filename,
-                    byte_size=byte_size,
-                    status=ProcessingStatus.PENDING,
-                    attempts=0,
-                    dispatch_id=dispatch_id,
-                    uploaded_at=now,
-                    extraction_requested_at=now,
-                    upload_check_at=now + _UPLOAD_GRACE_PERIOD,
-                )
+    @staticmethod
+    def _reserve_document(
+        session: Session, document_id: UUID, filename: str | None, byte_size: int
+    ) -> DocumentTransition:
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        dispatch_id = uuid4()
+        session.add(
+            StoredDocument(
+                document_id=document_id,
+                filename=filename,
+                byte_size=byte_size,
+                status=ProcessingStatus.PENDING,
+                attempts=0,
+                dispatch_id=dispatch_id,
+                uploaded_at=now,
+                extraction_requested_at=now,
+                upload_check_at=now + _UPLOAD_GRACE_PERIOD,
             )
-            transition = DocumentTransition(
-                LifecycleEvent.UPLOAD_RESERVED, now, document_id, dispatch_id
-            )
-        self._report(transition)
+        )
+        return DocumentTransition(
+            LifecycleEvent.UPLOAD_RESERVED, now, document_id, dispatch_id
+        )
 
-    def confirm_upload(self, document_id: UUID) -> DocumentSummary:
+    @staticmethod
+    def _existing_reservation(
+        session: Session,
+        attempt: StoredUploadAttempt,
+        byte_size: int,
+        content_sha256: str,
+    ) -> UploadReservation:
+        if attempt.deleted_at is not None:
+            raise UploadClosed
+        if attempt.byte_size != byte_size or attempt.content_sha256 != content_sha256:
+            raise UploadConflict
+        document = session.get(StoredDocument, attempt.document_id)
+        if document is None:
+            raise UploadClosed
+        summary = (
+            DocumentSummary.model_validate(document)
+            if document.upload_check_at is None
+            else None
+        )
+        return UploadReservation(attempt.document_id, summary)
+
+    def reserve_upload(
+        self,
+        document_id: UUID,
+        filename: str | None,
+        byte_size: int,
+        *,
+        upload_id: UUID | None = None,
+        content_sha256: str | None = None,
+    ) -> UploadReservation:
+        transition: DocumentTransition | None = None
+        reservation: UploadReservation
+        with self._sessions.begin() as session:
+            if upload_id is None:
+                transition = self._reserve_document(
+                    session, document_id, filename, byte_size
+                )
+                reservation = UploadReservation(document_id)
+            else:
+                if content_sha256 is None:
+                    raise ValueError("A content hash is required for upload IDs.")
+                attempt = session.scalar(
+                    select(StoredUploadAttempt)
+                    .where(StoredUploadAttempt.upload_id == upload_id)
+                    .with_for_update()
+                )
+                if attempt is not None:
+                    reservation = self._existing_reservation(
+                        session, attempt, byte_size, content_sha256
+                    )
+                else:
+                    try:
+                        with session.begin_nested():
+                            session.add(
+                                StoredUploadAttempt(
+                                    upload_id=upload_id,
+                                    document_id=document_id,
+                                    byte_size=byte_size,
+                                    content_sha256=content_sha256,
+                                )
+                            )
+                            session.flush()
+                    except IntegrityError:
+                        attempt = session.scalar(
+                            select(StoredUploadAttempt)
+                            .where(StoredUploadAttempt.upload_id == upload_id)
+                            .with_for_update()
+                        )
+                        if attempt is None:
+                            raise
+                        reservation = self._existing_reservation(
+                            session, attempt, byte_size, content_sha256
+                        )
+                    else:
+                        transition = self._reserve_document(
+                            session, document_id, filename, byte_size
+                        )
+                        reservation = UploadReservation(document_id)
+        if transition is not None:
+            self._report(transition)
+        return reservation
+
+    def confirm_upload(
+        self, document_id: UUID, *, ensure_original: Callable[[], None] | None = None
+    ) -> DocumentSummary:
         with self._sessions.begin() as session:
             document = session.execute(
                 select(StoredDocument)
                 .where(StoredDocument.document_id == document_id)
                 .with_for_update()
-            ).scalar_one()
+            ).scalar_one_or_none()
+            if document is None:
+                raise UploadClosed
             if document.upload_check_at is None:
                 return DocumentSummary.model_validate(document)
+            # A replay must not write after another request makes the PDF deletable.
+            if ensure_original is not None:
+                ensure_original()
             now = session.execute(select(func.clock_timestamp())).scalar_one()
             document.upload_check_at = None
             document.dispatch_at = now
@@ -320,6 +431,20 @@ class DocumentStore:
                 status=session.execute(_LIBRARY_READINESS).scalar_one()
             )
 
+    def upload_status(self, upload_id: UUID) -> UploadAttempt:
+        with self._sessions() as session:
+            attempt = session.get(StoredUploadAttempt, upload_id)
+            if attempt is None or attempt.deleted_at is not None:
+                return UploadAttemptAbsent(status="absent")
+            document = session.get(StoredDocument, attempt.document_id)
+            if document is None:
+                return UploadAttemptAbsent(status="absent")
+            if document.upload_check_at is None:
+                return UploadAttemptAccepted(
+                    status="accepted", document_id=attempt.document_id
+                )
+            return UploadAttemptPending(status="pending")
+
     def retry_index(
         self, document_id: UUID, failure_token: UUID
     ) -> DocumentRead | None:
@@ -346,6 +471,15 @@ class DocumentStore:
                 return session.get(DocumentCleanup, document_id) is not None
             if document.upload_check_at is not None:
                 raise DeletionConflict
+            attempt = session.scalar(
+                select(StoredUploadAttempt)
+                .where(StoredUploadAttempt.document_id == document_id)
+                .with_for_update()
+            )
+            if attempt is not None and attempt.deleted_at is None:
+                attempt.deleted_at = session.execute(
+                    select(func.clock_timestamp())
+                ).scalar_one()
             session.delete(document)
             session.add(DocumentCleanup(document_id=document_id))
 

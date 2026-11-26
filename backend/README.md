@@ -38,15 +38,17 @@ The worker makes zero Ollama requests for a document with no extracted text. The
 
 ## Asynchronous PDF processing
 
-Send `POST /api/documents` with one PDF in the multipart field `file`.
+Send `POST /api/documents` with one PDF in the multipart field `file`. Read the configured limits from `GET /api/documents/upload-limits`.
 
 ```powershell
 curl.exe --fail-with-body -i -F "file=@report.pdf" http://127.0.0.1:8000/api/documents
 ```
 
-The API responds with `202 Accepted`, a document summary, and a `Location` header for `GET /api/documents/{document_id}`. The summary contains the ID, filename, byte size, status, attempt count, page count when completed, and error code when failed. Status progresses through `pending`, `processing`, and `completed` or `failed`. A retry returns the document to `pending`. The original PDF is stored in MinIO when the API accepts the upload.
+The API responds with `202 Accepted`, a document summary, and a `Location` header for `GET /api/documents/{document_id}`. The summary contains the ID, filename, byte size, status, attempt count, page count when completed, and error code when failed. Status progresses through `pending`, `processing`, and `completed` or `failed`. Retrying a failed extraction returns the document to `pending`. The original PDF is stored in MinIO when the API accepts the upload.
 
 The API reserves the document ID in PostgreSQL before writing to MinIO. If the request is interrupted after the object write, the worker verifies the object and schedules extraction under the same ID. Reservations without a confirmed object remain pending and are checked periodically. Apply `alembic upgrade head` before starting the updated API and worker.
+
+For upload recovery, include an optional UUID multipart field named `upload_id`. After a disconnect, read `GET /api/documents/uploads/{upload_id}` for `pending`, `accepted` with a document ID, or `absent`. Resend the same PDF with the original upload ID to recover the reservation. Replays of an accepted upload return the current document summary. A different payload returns `409`. An attempt closed by document deletion returns `410` on replay.
 
 `GET /api/documents/{document_id}/extraction` returns the same extraction shape as the synchronous endpoint. It returns `409` while the result is unavailable. Both read endpoints return `404` for an unknown ID. Uploads return `413` when oversized, `415` when the file does not have a PDF header, and `503` when persistence is unavailable. Structural PDF validation happens in the worker.
 

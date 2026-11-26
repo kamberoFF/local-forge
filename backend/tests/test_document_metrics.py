@@ -20,6 +20,7 @@ from document_lifecycle import DocumentTransition, LifecycleEvent, LifecycleServ
 from document_metrics import DocumentMetrics, MetricsSettings, open_document_metrics
 from document_models import DocumentSummary, ProcessingStatus
 from document_storage import DocumentStorageError
+from document_store import UploadReservation
 from main import app
 
 
@@ -42,7 +43,7 @@ def test_upload_records_only_handler_outcomes(monkeypatch):
         yield DocumentMetrics(provider.get_meter("test"))
 
     class Store:
-        def reserve_upload(self, document_id, filename, byte_size):
+        def reserve_upload(self, document_id, filename, byte_size, **kwargs):
             self.summary = DocumentSummary(
                 document_id=document_id,
                 filename=filename,
@@ -52,6 +53,7 @@ def test_upload_records_only_handler_outcomes(monkeypatch):
                 page_count=None,
                 error_code=None,
             )
+            return UploadReservation(document_id)
 
         def confirm_upload(self, document_id):
             return self.summary

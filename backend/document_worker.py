@@ -21,7 +21,7 @@ from document_models import (
 )
 from document_settings import DocumentSettings, WorkerSettings
 from document_storage import DocumentStorage, DocumentStorageError
-from document_store import DocumentStore
+from document_store import DocumentStore, UploadClosed
 from pdf_runner import PdfRunnerError, PdfRunnerUnavailable, run_pdf_extraction
 
 WORK_QUEUE = "local-forge.documents.extract"
@@ -39,6 +39,8 @@ def _recover_upload(
     try:
         if storage.has_original(document_id, byte_size):
             store.confirm_upload(document_id)
+    except UploadClosed:
+        return
     except DocumentStorageError:
         lifecycle.upload_unavailable(document_id)
     except SQLAlchemyError:

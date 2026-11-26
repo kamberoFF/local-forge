@@ -1,5 +1,5 @@
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import (
@@ -118,6 +118,31 @@ class DocumentPage(BaseModel):
 
 class LibraryReadiness(BaseModel):
     status: Literal["empty", "preparing", "needs_attention", "ready"]
+
+
+class UploadAttemptPending(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["pending"]
+
+
+class UploadAttemptAccepted(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["accepted"]
+    document_id: UUID
+
+
+class UploadAttemptAbsent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["absent"]
+
+
+UploadAttempt = Annotated[
+    UploadAttemptPending | UploadAttemptAccepted | UploadAttemptAbsent,
+    Field(discriminator="status"),
+]
 
 
 class DocumentDeletionPending(BaseModel):

@@ -103,6 +103,36 @@ def test_cleanup_downgrade_preserves_pending_work(index_database):
     assert not inspect(engine).has_table("document_cleanup")
 
 
+def test_upload_attempts_migration_tracks_closed_ids(index_database):
+    engine, config = index_database
+    command.upgrade(config, "head")
+    inspector = inspect(engine)
+    assert inspector.has_table("upload_attempts")
+    assert {column["name"] for column in inspector.get_columns("upload_attempts")} == {
+        "upload_id",
+        "document_id",
+        "byte_size",
+        "content_sha256",
+        "deleted_at",
+        "created_at",
+    }
+    assert next(
+        index
+        for index in inspector.get_indexes("upload_attempts")
+        if index["name"] == "ix_upload_attempts_document_id"
+    )["unique"]
+    assert {
+        constraint["name"]
+        for constraint in inspector.get_check_constraints("upload_attempts")
+    } == {
+        "ck_upload_attempts_byte_size",
+        "ck_upload_attempts_content_sha256",
+    }
+
+    command.downgrade(config, "0006_document_cleanup")
+    assert not inspect(engine).has_table("upload_attempts")
+
+
 def test_delete_cascades_after_migration_and_excludes_the_document_from_search(
     index_database,
 ):

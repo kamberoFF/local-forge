@@ -2,6 +2,7 @@ import logging
 from binascii import Error as Base64Error
 from contextvars import ContextVar
 from functools import cache
+from hashlib import sha256
 from time import monotonic
 from typing import Annotated
 from uuid import UUID, uuid4
@@ -9,6 +10,7 @@ from uuid import UUID, uuid4
 from fastapi import (
     APIRouter,
     File,
+    Form,
     HTTPException,
     Path,
     Query,
@@ -38,7 +40,9 @@ from document_models import (
     ExtractedPage,
     FailedDocumentStatus,
     LibraryReadiness,
+    PdfLimits,
     ReplayRequest,
+    UploadAttempt,
 )
 from document_preview import (
     PageTextRange,
@@ -49,7 +53,13 @@ from document_preview import (
 )
 from document_settings import DatabaseSettings, DocumentSettings, IngestionSettings
 from document_storage import DocumentStorage, DocumentStorageError
-from document_store import DeletionConflict, DocumentStore, ReplayConflict
+from document_store import (
+    DeletionConflict,
+    DocumentStore,
+    ReplayConflict,
+    UploadClosed,
+    UploadConflict,
+)
 from documents import PDF_MULTIPART_OVERHEAD_BYTES, read_pdf_upload
 from pdf_runner import PdfRunnerError, PdfRunnerUnavailable
 
@@ -143,18 +153,49 @@ def _require_same_origin(request: Request) -> None:
             )
 
 
+def _confirm_original(
+    store: DocumentStore,
+    storage: DocumentStorage,
+    document_id: UUID,
+    data: bytes,
+    *,
+    recoverable: bool,
+) -> DocumentSummary:
+    if not recoverable:
+        storage.save(document_id, data)
+        return store.confirm_upload(document_id)
+
+    def ensure_original() -> None:
+        if not storage.has_original(document_id, len(data)):
+            storage.save(document_id, data)
+
+    return store.confirm_upload(document_id, ensure_original=ensure_original)
+
+
 def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
     router = APIRouter(prefix="/api/documents")
     max_upload_bytes = settings.limits.max_upload_bytes
+
+    @router.get("/upload-limits")
+    def upload_limits(response: Response) -> PdfLimits:
+        response.headers["Cache-Control"] = "no-store"
+        return settings.limits
 
     @router.post(
         "",
         status_code=202,
         max_body_size=max_upload_bytes + PDF_MULTIPART_OVERHEAD_BYTES,
-        form_limits={"max_files": 1, "max_fields": 0},
+        form_limits={"max_files": 1, "max_fields": 1},
+        responses={
+            409: {"description": "Upload ID reused with a different payload"},
+            410: {"description": "Upload attempt was deleted"},
+        },
     )
     def upload_document(
-        file: Annotated[UploadFile, File()], response: Response, request: Request
+        file: Annotated[UploadFile, File()],
+        response: Response,
+        request: Request,
+        upload_id: Annotated[UUID | None, Form()] = None,
     ) -> DocumentSummary:
         started_at = monotonic()
         metrics = _request_metrics(request)
@@ -174,13 +215,35 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
             document_id = uuid4()
             store = get_document_store()
             storage = get_document_storage()
-            store.reserve_upload(document_id, file.filename, len(data))
+            reservation = store.reserve_upload(
+                document_id,
+                file.filename,
+                len(data),
+                upload_id=upload_id,
+                content_sha256=sha256(data).hexdigest() if upload_id else None,
+            )
             reserved = True
-            storage.save(document_id, data)
-            summary = store.confirm_upload(document_id)
+            document_id = reservation.document_id
+            summary = reservation.summary
+            if summary is None:
+                summary = _confirm_original(
+                    store, storage, document_id, data, recoverable=upload_id is not None
+                )
             response.headers["Location"] = f"/api/documents/{document_id}"
             outcome = "accepted"
             return summary
+        except UploadConflict as exc:
+            outcome = "rejected"
+            raise HTTPException(
+                status_code=409,
+                detail="This upload ID was already used for a different file.",
+            ) from exc
+        except UploadClosed as exc:
+            outcome = "rejected"
+            raise HTTPException(
+                status_code=410,
+                detail="This upload attempt was deleted.",
+            ) from exc
         except HTTPException:
             outcome = "rejected"
             raise
@@ -228,6 +291,19 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
     router.add_api_route(
         "/readiness",
         library_readiness,
+        methods=["GET"],
+        route_class_override=_NoStoreRoute,
+    )
+
+    def upload_status(upload_id: UUID) -> UploadAttempt:
+        try:
+            return get_document_store().upload_status(upload_id)
+        except (ValidationError, SQLAlchemyError) as exc:
+            raise _service_unavailable(exc) from exc
+
+    router.add_api_route(
+        "/uploads/{upload_id}",
+        upload_status,
         methods=["GET"],
         route_class_override=_NoStoreRoute,
     )

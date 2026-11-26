@@ -81,6 +81,14 @@ def _replay(client: TestClient, document_id: str, token: str):
     )
 
 
+def _upload_with_id(client: TestClient, data: bytes, upload_id, filename="sample.pdf"):
+    return client.post(
+        "/api/documents",
+        files={"file": (filename, data)},
+        data={"upload_id": str(upload_id)},
+    )
+
+
 def _execute_sql(settings: WorkerSettings, sql: str, **params):
     engine = create_engine(settings.database_url)
     try:
@@ -163,6 +171,12 @@ def services(monkeypatch):
         engine = create_engine(settings.database_url)
         try:
             with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "DELETE FROM upload_attempts WHERE document_id IN :ids"
+                    ).bindparams(bindparam("ids", expanding=True, type_=Uuid())),
+                    {"ids": created_ids},
+                )
                 connection.execute(
                     text("DELETE FROM documents WHERE document_id IN :ids").bindparams(
                         bindparam("ids", expanding=True, type_=Uuid())
@@ -482,6 +496,161 @@ def test_real_worker_recovers_and_persists_processing_outcomes(
             (1, "Private stored page text"),
             (2, ""),
         ]
+
+
+def test_upload_id_recovers_the_accepted_document_and_converges(services):
+    _, _, created_ids = services
+    original = b"%PDF-1.7\nstable upload"
+    upload_id = uuid4()
+
+    with TestClient(app) as client:
+        first = _upload_with_id(client, original, upload_id)
+        assert first.status_code == 202, first.text
+        document_id = first.json()["document_id"]
+        created_ids.append(UUID(document_id))
+        assert first.headers["location"] == f"/api/documents/{document_id}"
+
+        accepted = client.get(f"/api/documents/uploads/{upload_id}")
+        assert accepted.status_code == 200
+        assert accepted.json() == {
+            "status": "accepted",
+            "document_id": document_id,
+        }
+        assert accepted.headers["cache-control"] == "no-store"
+
+        replay = _upload_with_id(client, original, upload_id)
+        assert replay.status_code == 202, replay.text
+        assert replay.json()["document_id"] == document_id
+        assert replay.headers["location"] == f"/api/documents/{document_id}"
+
+        assert client.get(f"/api/documents/uploads/{uuid4()}").json() == {
+            "status": "absent"
+        }
+
+        other = _upload(client, original)
+        created_ids.append(UUID(other))
+        assert other != document_id
+        assert client.get(f"/api/documents/{document_id}").status_code == 200
+
+
+def test_upload_id_replays_after_a_partial_write(services, monkeypatch):
+    settings, minio, created_ids = services
+    original = b"%PDF-1.7\npartial write"
+    upload_id = uuid4()
+    storage = get_document_storage()
+    save = storage.save
+
+    def interrupt_after_write(document_id, data):
+        created_ids.append(document_id)
+        save(document_id, data)
+        raise DocumentStorageError("Simulated interruption after the object write.")
+
+    with TestClient(app) as client:
+        with monkeypatch.context() as fault:
+            fault.setattr(storage, "save", interrupt_after_write)
+            interrupted = _upload_with_id(client, original, upload_id)
+        assert interrupted.status_code == 503
+        (document_id,) = created_ids
+        assert client.get(f"/api/documents/uploads/{upload_id}").json() == {
+            "status": "pending"
+        }
+
+        retry = _upload_with_id(client, original, upload_id)
+        assert retry.status_code == 202, retry.text
+        assert retry.json()["document_id"] == str(document_id)
+        assert client.get(f"/api/documents/uploads/{upload_id}").json() == {
+            "status": "accepted",
+            "document_id": str(document_id),
+        }
+        assert minio.stat_object(
+            settings.minio_bucket, f"{document_id}.pdf"
+        ).size == len(original)
+
+
+def test_upload_id_rejects_a_different_payload(services):
+    _, _, created_ids = services
+    original = b"%PDF-1.7\noriginal payload"
+    upload_id = uuid4()
+
+    with TestClient(app) as client:
+        first = _upload_with_id(client, original, upload_id)
+        assert first.status_code == 202, first.text
+        document_id = first.json()["document_id"]
+        created_ids.append(UUID(document_id))
+
+        conflict = _upload_with_id(client, b"%PDF-1.7\ndifferent payload", upload_id)
+        assert conflict.status_code == 409
+        assert conflict.json() == {
+            "detail": "This upload ID was already used for a different file."
+        }
+        assert client.get(f"/api/documents/uploads/{upload_id}").json() == {
+            "status": "accepted",
+            "document_id": document_id,
+        }
+        assert client.get(f"/api/documents/{document_id}").status_code == 200
+
+
+def test_concurrent_uploads_with_the_same_id_converge(services, monkeypatch):
+    _, _, created_ids = services
+    original = b"%PDF-1.7\nconcurrent upload"
+    upload_id = uuid4()
+    start = Barrier(4, timeout=10)
+    reserved = Barrier(4, timeout=10)
+    store = get_document_store()
+    storage = get_document_storage()
+    reserve = store.reserve_upload
+    save = storage.save
+    writes = []
+
+    def reserve_before_any_write(*args, **kwargs):
+        reservation = reserve(*args, **kwargs)
+        reserved.wait()
+        return reservation
+
+    def record_write(document_id, data):
+        writes.append(document_id)
+        save(document_id, data)
+
+    monkeypatch.setattr(store, "reserve_upload", reserve_before_any_write)
+    monkeypatch.setattr(storage, "save", record_write)
+
+    with TestClient(app) as client:
+
+        def request(_):
+            start.wait()
+            return _upload_with_id(client, original, upload_id)
+
+        with ThreadPoolExecutor(max_workers=4) as requests:
+            responses = list(requests.map(request, range(4)))
+
+    assert {response.status_code for response in responses} == {202}
+    document_ids = {response.json()["document_id"] for response in responses}
+    assert len(document_ids) == 1
+    created_ids.append(UUID(document_ids.pop()))
+    assert writes == created_ids
+
+
+def test_deleted_upload_id_stays_closed(services):
+    _, _, created_ids = services
+    original = b"%PDF-1.7\ndeleted upload"
+    upload_id = uuid4()
+
+    with TestClient(app) as client:
+        first = _upload_with_id(client, original, upload_id)
+        assert first.status_code == 202, first.text
+        document_id = first.json()["document_id"]
+        created_ids.append(UUID(document_id))
+
+        deleted = client.delete(f"/api/documents/{document_id}")
+        assert deleted.status_code == 202
+        assert client.get(f"/api/documents/uploads/{upload_id}").json() == {
+            "status": "absent"
+        }
+
+        retry = _upload_with_id(client, original, upload_id)
+        assert retry.status_code == 410
+        assert retry.json() == {"detail": "This upload attempt was deleted."}
+        assert client.get(f"/api/documents/{document_id}").status_code == 404
 
 
 def test_collection_pages_tied_and_undated_uploads_during_new_upload(services):

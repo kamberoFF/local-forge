@@ -4,21 +4,30 @@ import { cleanup, fireEvent, render, waitFor, within } from '@solidjs/testing-li
 import { afterEach, expect, test, vi } from 'vitest';
 
 import DocumentUpload from './DocumentUpload';
+import UploadStatus from './UploadStatus';
+import { UploadProvider } from './upload-context';
 
 function renderDocuments() {
   const Router = createRouter({
-    routes: [{ path: '/', component: DocumentUpload }],
+    routes: [
+      { path: '/', component: DocumentUpload },
+      { path: '/ask', component: () => <h1>Ask PDFs</h1> },
+    ],
     scrollRestoration: false,
   });
   return render(() => (
-    <Router>
-      {(props) => (
-        <>
-          <a href="/" noscroll="">Home</a>
-          {props.children}
-        </>
-      )}
-    </Router>
+    <UploadProvider>
+      <Router>
+        {(props) => (
+          <>
+            <a href="/" noscroll="">Home</a>
+            <a href="/ask" noscroll="">Ask PDFs</a>
+            <UploadStatus />
+            {props.children}
+          </>
+        )}
+      </Router>
+    </UploadProvider>
   ));
 }
 
@@ -26,7 +35,9 @@ const id = '452f9921-9ca2-4faf-b803-ae31c8b81f18';
 const document = { document_id: id, filename: 'sample.pdf', attempts: 0 };
 const failureToken = '5ed8cf6c-cb72-4dae-a25d-333e70b4891c';
 const collectionPath = '/api/documents';
+const limitsPath = `${collectionPath}/upload-limits`;
 const statusPath = `${collectionPath}/${id}`;
+const defaultLimits = { max_upload_bytes: 128 * 1024 * 1024, max_pages: 2000 };
 const failedDocument = {
   ...document,
   status: 'failed',
@@ -38,16 +49,85 @@ const failedDocument = {
 
 function stubDocuments(
   request: (path: string, init: RequestInit) => Response | Promise<Response>,
+  limits = defaultLimits,
 ) {
   const fetchDocument = vi.fn(async (path: string, init: RequestInit) =>
-    request(path, init),
+    path === limitsPath ? Response.json(limits) : request(path, init),
   );
   vi.stubGlobal('fetch', fetchDocument);
   return fetchDocument;
 }
 
+type FakeProgressEvent = { loaded: number; total: number; lengthComputable: boolean };
+
+class FakeXhr {
+  static instances: FakeXhr[] = [];
+
+  upload = {
+    onprogress: null as ((event: FakeProgressEvent) => void) | null,
+    onload: null as (() => void) | null,
+  };
+  status = 0;
+  response: unknown = undefined;
+  responseType = '';
+  onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  ontimeout: (() => void) | null = null;
+  onabort: (() => void) | null = null;
+  method = '';
+  url = '';
+  body: unknown = null;
+
+  constructor() {
+    FakeXhr.instances.push(this);
+  }
+
+  open(method: string, url: string) {
+    this.method = method;
+    this.url = url;
+  }
+
+  send(body: unknown) {
+    this.body = body;
+  }
+
+  abort() {
+    this.onabort?.();
+  }
+
+  progress(loaded: number, total: number | null) {
+    this.upload.onprogress?.({
+      loaded,
+      total: total ?? 0,
+      lengthComputable: total !== null,
+    });
+  }
+
+  transferComplete() {
+    this.upload.onload?.();
+  }
+
+  respond(status: number, response?: unknown) {
+    this.status = status;
+    this.response = response;
+    this.onload?.();
+  }
+
+  fail() {
+    this.onerror?.();
+  }
+
+}
+
+function stubUploads() {
+  FakeXhr.instances = [];
+  vi.stubGlobal('XMLHttpRequest', FakeXhr);
+  return FakeXhr;
+}
+
 afterEach(() => {
   cleanup();
+  sessionStorage.clear();
   window.history.replaceState(null, '', '/');
   vi.unstubAllGlobals();
 });
@@ -72,9 +152,11 @@ test('removes an accepted upload and follows original cleanup through completion
       return new Response(null, { status: 202, headers: { Location: deletionPath } });
     }
     if (path === deletionPath) {
-      return ++statusChecks === 1
-        ? Response.json({ status: 'pending' })
-        : new Response(null, { status: 204 });
+      switch (++statusChecks) {
+        case 1: return Response.json({ status: 'pending' });
+        case 2: return new Response(null, { status: 503 });
+        default: return new Response(null, { status: 204 });
+      }
     }
     if (path === statusPath) return Response.json(completed);
     return Response.json({ items: [completed], next_cursor: null });
@@ -88,11 +170,120 @@ test('removes an accepted upload and follows original cleanup through completion
   fireEvent.click(within(confirmation).getByRole('button', { name: 'Delete permanently' }));
 
   expect(await view.findByText('Original PDF cleanup is pending.')).toBeInTheDocument();
+  expect(view.getByText('Document deleted.')).toBeVisible();
   expect(view.queryByRole('link', { name: 'sample.pdf' })).toBeNull();
   expect(view.queryByRole('link', { name: 'Open extraction JSON' })).toBeNull();
   expect(fetchDocument).toHaveBeenCalledWith(statusPath, expect.objectContaining({ method: 'DELETE' }));
-  expect(await view.findByText('Document deleted and original PDF removed.', {}, { timeout: 3000 }))
+  fireEvent.click(await view.findByRole('button', { name: 'Retry cleanup status' }, { timeout: 3000 }));
+  expect(await view.findByText('Document deleted and original PDF removed.'))
     .toBeInTheDocument();
+});
+
+async function beginUpload(view: ReturnType<typeof renderDocuments>, file: File) {
+  const form = view.getByRole('form', { name: 'Upload a PDF' });
+  await waitFor(() => expect(within(form).getByRole('button', { name: 'Upload PDF' })).toBeEnabled());
+  fireEvent.change(view.getByLabelText('PDF file'), { target: { files: [file] } });
+  fireEvent.submit(form);
+}
+
+function sentUploadId(xhr: FakeXhr | undefined) {
+  const body = xhr?.body;
+  expect(body).toBeInstanceOf(FormData);
+  const uploadId = body instanceof FormData ? body.get('upload_id') : null;
+  expect(uploadId).toMatch(/^[a-f\d-]{36}$/);
+  return uploadId;
+}
+
+test('keeps upload progress and confirmation in the shell when navigating to Ask', async () => {
+  const requests = stubUploads().instances;
+  stubDocuments((path) => path === statusPath
+    ? Response.json({ ...document, status: 'failed', error_code: 'password_required', failure_token: failureToken, failure_notification_confirmed: true })
+    : Response.json({ items: [], next_cursor: null }));
+  const view = renderDocuments();
+  await beginUpload(view, new File(['%PDF-sample'], 'sample.pdf'));
+  const shell = await view.findByRole('region', { name: 'Upload status' });
+  expect(within(shell).getByRole('progressbar')).not.toHaveAttribute('value');
+  requests[0]?.progress(5, null);
+  expect(await within(shell).findByText(/5 bytes sent/)).toBeVisible();
+  fireEvent.click(view.getByRole('link', { name: 'Ask PDFs' }));
+  expect(await view.findByRole('heading', { name: 'Ask PDFs' })).toBeVisible();
+  requests[0]?.progress(15, 30);
+  await waitFor(() => expect(within(shell).getByRole('progressbar')).toHaveAttribute('value', '15'));
+  expect(within(shell).getByText(/15 bytes of 30 bytes/)).toBeVisible();
+  expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+  requests[0]?.transferComplete();
+  expect(await within(shell).findByText('Waiting for confirmation')).toBeVisible();
+  expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+  requests[0]?.respond(202, { ...document, status: 'processing' });
+  expect(await within(shell).findByRole('link', { name: 'sample.pdf' })).toHaveAttribute('href', `/?document=${id}`);
+  expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+  expect(sessionStorage.length).toBe(0);
+});
+
+test('keeps an unconfirmed upload ID after reload, a failed read, and an absent read', async () => {
+  const requests = stubUploads().instances;
+  let uploadChecks = 0;
+  const fetchDocument = stubDocuments((path) => {
+    if (path.startsWith(`${collectionPath}/uploads/`)) {
+      return ++uploadChecks === 1 ? new Response(null, { status: 503 }) : Response.json({ status: 'absent' });
+    }
+    return Response.json({ items: [], next_cursor: null });
+  });
+  const file = new File(['%PDF-sample'], 'sample.pdf');
+  const firstView = renderDocuments();
+  await beginUpload(firstView, file);
+  const uploadId = sentUploadId(requests[0]);
+  requests[0]?.fail();
+  expect(await firstView.findByText('Unconfirmed')).toBeVisible();
+  firstView.unmount();
+
+  const view = renderDocuments();
+  expect(await view.findByText('Unconfirmed')).toBeVisible();
+  fireEvent.click(view.getByRole('button', { name: 'Check status' }));
+  expect(await view.findByText(/Could not check upload status/)).toBeVisible();
+  fireEvent.click(view.getByRole('button', { name: 'Check status' }));
+  expect(await view.findByText(/server has no record/)).toBeVisible();
+  expect(fetchDocument.mock.calls.filter(([path]) => path === `${collectionPath}/uploads/${uploadId}`)).toHaveLength(2);
+
+  await beginUpload(view, file);
+  expect(sentUploadId(requests[1])).toBe(uploadId);
+  requests[1]?.respond(409);
+  expect(await view.findByText('Retry rejected')).toBeVisible();
+  expect(view.getByRole('button', { name: 'Check status' })).toBeVisible();
+  expect(sessionStorage.length).toBe(1);
+  await beginUpload(view, file);
+  expect(sentUploadId(requests[2])).toBe(uploadId);
+  requests[2]?.respond(413);
+  expect(await view.findByRole('alert')).toHaveTextContent('exceeds the server’s upload size limit');
+  expect(view.queryByText('Unconfirmed')).toBeNull();
+  expect(sessionStorage.length).toBe(0);
+});
+
+test('finds the accepted document after the upload response is lost and the page reloads', async () => {
+  const requests = stubUploads().instances;
+  stubDocuments(() => Response.json({ items: [], next_cursor: null }));
+  const firstView = renderDocuments();
+  await beginUpload(firstView, new File(['%PDF-sample'], 'sample.pdf'));
+  const uploadId = sentUploadId(requests[0]);
+  requests[0]?.transferComplete();
+  requests[0]?.respond(202, { document_id: 'invalid' });
+  expect(await firstView.findByText('Unconfirmed')).toBeVisible();
+  firstView.unmount();
+
+  const fetchDocument = stubDocuments((path) => {
+    if (path === `${collectionPath}/uploads/${uploadId}`) {
+      return Response.json({ status: 'accepted', document_id: id });
+    }
+    if (path === statusPath) return Response.json(failedDocument);
+    return Response.json({ items: [], next_cursor: null });
+  });
+  const view = renderDocuments();
+  fireEvent.click(await view.findByRole('button', { name: 'Check status' }));
+  expect(await view.findByRole('link', { name: 'sample.pdf' }))
+    .toHaveAttribute('href', `/?document=${id}`);
+  expect(fetchDocument).toHaveBeenCalledWith(statusPath, expect.anything());
+  expect(requests).toHaveLength(1);
+  expect(sessionStorage.length).toBe(0);
 });
 
 test('confirms the filename as text and keeps the upload available after a failed delete', async () => {
@@ -179,7 +370,7 @@ test('resumes accepted cleanup on revisits and keeps late responses out of other
     .toEqual([[statusPath, expect.anything()]]);
 
   window.history.back();
-  expect(await view.findByText('This document is unavailable.')).toBeInTheDocument();
+  expect(await view.findByText('Document deleted.')).toBeInTheDocument();
   expect(await view.findByText('Original PDF cleanup is pending.')).toBeInTheDocument();
   await waitFor(() => expect(fetchDocument.mock.calls.filter(([path]) => path === deletionPath))
     .toHaveLength(1));
@@ -189,7 +380,6 @@ test('resumes accepted cleanup on revisits and keeps late responses out of other
   cleanupComplete = true;
   window.history.back();
   expect(await view.findByText('Document deleted and original PDF removed.')).toBeInTheDocument();
-  expect(view.getByText('This document is unavailable.')).toBeInTheDocument();
 
   fireEvent.click(view.getByRole('link', { name: 'other.pdf' }));
   expect(await view.findByText('2 pages extracted')).toBeInTheDocument();
@@ -224,13 +414,53 @@ test('reports accepted cleanup after returning while the delete request is in fl
     status: 202, headers: { Location: deletionPath },
   }));
   expect(await view.findByText('Original PDF cleanup is pending.')).toBeInTheDocument();
-  expect(view.getByText('This document is unavailable.')).toBeInTheDocument();
+  expect(view.getByText('Document deleted.')).toBeInTheDocument();
   expect(fetchDocument.mock.calls.filter(([path]) => path === deletionPath)).toHaveLength(1);
 });
 
+test('shows configured PDF limits and rejects an oversized file before uploading', async () => {
+  const fetchDocument = stubDocuments(
+    () => Response.json({ items: [], next_cursor: null }),
+    { max_upload_bytes: 8, max_pages: 500 },
+  );
+  const view = renderDocuments();
+  expect(await view.findByText('Maximum 8 bytes and 500 pages per PDF.')).toBeVisible();
+
+  const input = view.getByLabelText('PDF file');
+  const file = new File(['123456789'], 'large.pdf', { type: 'application/pdf' });
+  fireEvent.change(input, { target: { files: [file] } });
+  fireEvent.submit(view.getByRole('form', { name: 'Upload a PDF' }));
+
+  expect(await view.findByRole('alert')).toHaveTextContent('Choose a PDF of 8 bytes or less.');
+  expect(fetchDocument.mock.calls.some(([, init]) => init.method === 'POST')).toBe(false);
+});
+
+test('waits for configured upload limits and offers a retry when the read fails', async () => {
+  const requests = stubUploads().instances;
+  let limitsReads = 0;
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    if (path !== limitsPath) return Response.json({ items: [], next_cursor: null });
+    return ++limitsReads === 1
+      ? new Response(null, { status: 503 })
+      : Response.json(defaultLimits);
+  }));
+  const view = renderDocuments();
+  const form = view.getByRole('form', { name: 'Upload a PDF' });
+  const submit = within(form).getByRole('button', { name: 'Upload PDF' });
+  expect(submit).toBeDisabled();
+  fireEvent.change(view.getByLabelText('PDF file'), {
+    target: { files: [new File(['%PDF-sample'], 'sample.pdf')] },
+  });
+  fireEvent.submit(form);
+  expect(requests).toHaveLength(0);
+  fireEvent.click(await view.findByRole('button', { name: 'Retry limits' }));
+  await waitFor(() => expect(submit).toBeEnabled());
+  expect(within(form).getByText('Maximum 128 MiB and 2,000 pages per PDF.')).toBeVisible();
+});
+
 test('uploads a PDF, follows its persisted status, and preserves the link', async () => {
+  const requests = stubUploads().instances;
   let uploaded = false;
-  let statusChecks = 0;
   const completed = { ...document, status: 'completed', attempts: 1, page_count: 2 };
   const statuses = [
     { ...document, status: 'processing', attempts: 1 },
@@ -239,16 +469,13 @@ test('uploads a PDF, follows its persisted status, and preserves the link', asyn
     { ...completed, index: { status: 'processing', attempts: 2 } },
     { ...completed, index: { status: 'ready', attempts: 2 } },
   ];
-  const fetchDocument = stubDocuments((path, init) => {
-    if (init.method === 'POST') {
-      uploaded = true;
-      return Response.json({ ...document, status: 'pending' }, { status: 202 });
-    }
+  let current = statuses[0];
+  stubDocuments((path) => {
     if (path === statusPath) {
-      return Response.json(statuses[statusChecks++]);
+      return Response.json(current);
     }
     return Response.json({
-      items: uploaded ? [statuses[0]] : [],
+      items: uploaded ? [current] : [],
       next_cursor: null,
     });
   });
@@ -256,35 +483,28 @@ test('uploads a PDF, follows its persisted status, and preserves the link', asyn
   const { artifact } = await captureArtifact(
     async () => {
       const view = renderDocuments();
-      fireEvent.change(view.getByLabelText('PDF file'), {
-        target: {
-          files: [
-            new File(['pdf fixture'], 'sample.pdf', {
-              type: 'application/pdf',
-            }),
-          ],
-        },
-      });
-      fireEvent.submit(view.getByRole('form', { name: 'Upload a PDF' }));
+      await beginUpload(view, new File(['pdf fixture'], 'sample.pdf', { type: 'application/pdf' }));
+      uploaded = true;
+      requests[0]?.respond(202, { ...document, status: 'pending' });
+      const shell = await view.findByRole('region', { name: 'Upload status' });
+      fireEvent.click(await within(shell).findByRole('link', { name: 'sample.pdf' }));
 
       const status = await view.findByRole('region', { name: 'Processing status' });
       expect(await within(status).findByText('Extracting text')).toBeInTheDocument();
-      expect(
-        await within(status).findByText('2 pages extracted', {}, { timeout: 3000 }),
-      ).toBeInTheDocument();
       expect(new URL(window.location.href).searchParams.get('document')).toBe(
         id,
       );
       const collection = view.getByRole('region', { name: 'Saved documents' });
       expect(await within(collection).findByRole('link', { name: 'sample.pdf' }))
         .toBeInTheDocument();
-      for (const label of ['Queued for indexing', 'Queued for indexing · Waiting to retry', 'Preparing for search', 'Ready for questions']) {
+      const labels = ['Queued for indexing', 'Queued for indexing · Waiting to retry', 'Preparing for search', 'Ready for questions'];
+      for (const [step, label] of labels.entries()) {
+        current = statuses[step + 1];
         expect(await within(status).findByText(label, {}, { timeout: 3000 })).toBeInTheDocument();
         expect(await within(collection).findByText(label)).toBeInTheDocument();
       }
+      expect(within(status).getByText('2 pages extracted')).toBeInTheDocument();
       expect(within(status).getByRole('link', { name: 'Open Ask' })).toHaveAttribute('href', '/ask');
-      expect(fetchDocument.mock.calls.filter(([path]) => path === statusPath))
-        .toHaveLength(statuses.length);
     },
     { scenario: 'document-upload' },
   );

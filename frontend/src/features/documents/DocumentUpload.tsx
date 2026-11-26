@@ -12,13 +12,13 @@ import {
   listDocuments,
   replayDocument,
   retryIndex,
-  uploadPdf,
 } from './api';
 import type {
   DeletionStatus, DocumentPage, DocumentStatus, DocumentSummary, IndexRetryRequest,
 } from './api';
 import DocumentCollection from './DocumentCollection';
 import { getIndexFeedback, isPreparing, readinessLabel } from './search-readiness';
+import { formatUploadSize, useUploads } from './upload-context';
 
 const POLL_INTERVAL_MS = 1500;
 const DOCUMENT_UNAVAILABLE = 'This document is unavailable.';
@@ -65,14 +65,17 @@ type CollectionRequest = {
 };
 
 export default function DocumentUpload() {
-  const [search, setSearch] = useSearchParams();
+  const uploads = useUploads();
+  const [search] = useSearchParams();
   const selectedId = () => {
     const id = search.document;
     return typeof id === 'string' && isDocumentId(id) ? id.toLowerCase() : undefined;
   };
+  const transferring = () => {
+    const kind = uploads.phase().kind;
+    return kind === 'sending' || kind === 'confirming';
+  };
   const [document, setDocument] = createSignal<DocumentStatus>();
-  const [uploading, setUploading] = createSignal(false);
-  const [uploadError, setUploadError] = createSignal('');
   const [statusError, setStatusError] = createSignal('');
   const [replaying, setReplaying] = createSignal(false);
   const [replayError, setReplayError] = createSignal(false);
@@ -82,7 +85,6 @@ export default function DocumentUpload() {
   const [collectionRefreshError, setCollectionRefreshError] = createSignal(false);
   const [confirmation, setConfirmation] = createSignal<DocumentStatus>();
   const [deletionFeedback, setDeletionFeedback] = createSignal<DeletionFeedback>();
-  let upload: AbortController | undefined;
   let currentSelection: string | undefined;
   const monitors = new Map<string, StatusMonitor>();
   const deletions = new Map<string, AbortController>();
@@ -262,13 +264,15 @@ export default function DocumentUpload() {
     } catch {
       if (signal.aborted) return;
       setDeletionFeedback('status-error');
+      stopCleanupMonitoring();
+      return;
     }
     monitor.timer = setTimeout(() => void pollCleanup(id, monitor), POLL_INTERVAL_MS);
   }
 
   function showAcceptedDeletion(id: string, status: DeletionStatus) {
     setDocument(undefined);
-    setStatusError(DOCUMENT_UNAVAILABLE);
+    setStatusError('');
     setDeletionFeedback(status);
     if (status === 'pending') {
       const monitor = { controller: new AbortController() };
@@ -292,6 +296,8 @@ export default function DocumentUpload() {
       const status = await deleteDocument(id, signal);
       if (signal.aborted) return;
       acceptedDeletions.set(id, status);
+      const upload = uploads.phase();
+      if (upload.kind === 'accepted' && upload.documentId === id) uploads.dismiss();
       stopMonitoring(id);
       setPage((previous) => ({
         ...previous,
@@ -311,7 +317,7 @@ export default function DocumentUpload() {
     }
   }
 
-  function selectDocument(id?: string, accepted?: DocumentStatus) {
+  function selectDocument(id?: string) {
     if (
       currentSelection &&
       currentSelection !== id &&
@@ -333,8 +339,8 @@ export default function DocumentUpload() {
     }
     setDeletionFeedback(id && deletions.has(id) ? 'submitting' : undefined);
     setStatusError('');
-    setDocument(accepted);
-    if (id) startMonitoring(id, accepted !== undefined);
+    setDocument(undefined);
+    if (id) startMonitoring(id);
   }
 
   createEffect(selectedId, (id) => {
@@ -380,9 +386,9 @@ export default function DocumentUpload() {
   }
 
   onSettled(() => {
+    uploads.ensureLimits();
     reloadCollection();
     return () => {
-      upload?.abort();
       replay?.abort();
       collectionRequest?.controller.abort();
       stopCleanupMonitoring();
@@ -391,40 +397,27 @@ export default function DocumentUpload() {
     };
   });
 
-  async function submit(
+  createEffect(
+    () => {
+      const current = uploads.phase();
+      return current.kind === 'accepted' ? current.documentId : undefined;
+    },
+    (acceptedId) => {
+      if (acceptedId !== undefined) reloadCollection();
+    },
+  );
+
+  function submit(
     event: SubmitEvent & { currentTarget: HTMLFormElement },
   ) {
     event.preventDefault();
-    if (upload) return;
+    if (uploads.busy()) return;
     const form = event.currentTarget;
     const input = form.elements.namedItem('file');
     const file =
       input instanceof HTMLInputElement ? input.files?.[0] : undefined;
     if (!file) return;
-
-    upload = new AbortController();
-    const { signal } = upload;
-    setUploading(true);
-    setUploadError('');
-    try {
-      const accepted = await uploadPdf(file, signal);
-      if (signal.aborted) return;
-      setSearch({ document: accepted.document_id }, { replace: true });
-      form.reset();
-      selectDocument(accepted.document_id, accepted);
-      reloadCollection();
-    } catch (error) {
-      if (!signal.aborted) {
-        setUploadError(
-          error instanceof DocumentApiError
-            ? error.message
-            : 'The upload could not be confirmed. Check your connection and try again.',
-        );
-      }
-    } finally {
-      upload = undefined;
-      if (!signal.aborted) setUploading(false);
-    }
+    if (uploads.start(file)) form.reset();
   }
 
   async function recover(recovery: Recovery) {
@@ -487,20 +480,24 @@ export default function DocumentUpload() {
           class="mt-2 block w-full rounded-lg border border-slate-300 p-2 text-sm file:mr-3 file:rounded-md file:border-0 file:bg-slate-100 file:px-3 file:py-2 file:font-semibold file:text-slate-800"
           type="file"
           accept=".pdf,application/pdf"
+          aria-describedby={uploads.limits() ? 'pdf-upload-limits' : undefined}
+          onChange={(event) => uploads.selectFile(event.currentTarget.files?.[0])}
           required
         />
+        <Show when={uploads.limits()}>
+          {(limits) => (
+            <p id="pdf-upload-limits" class="mt-2 text-sm text-slate-600">
+              Maximum {formatUploadSize(limits().max_upload_bytes)} and {limits().max_pages.toLocaleString()} pages per PDF.
+            </p>
+          )}
+        </Show>
         <button
           class="mt-5 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700 disabled:opacity-50"
           type="submit"
-          disabled={uploading()}
+          disabled={uploads.busy() || uploads.limits() === undefined}
         >
-          {uploading() ? 'Uploading…' : 'Upload PDF'}
+          {transferring() ? 'Uploading…' : 'Upload PDF'}
         </button>
-        <Show when={uploadError()}>
-          <p role="alert" class="mt-4 text-sm text-red-700">
-            {uploadError()}
-          </p>
-        </Show>
       </form>
 
       <div aria-live="polite" tabindex={-1} ref={statusView}>
@@ -562,10 +559,20 @@ export default function DocumentUpload() {
           <p class="mt-4 text-sm text-slate-700">Checking processing status…</p>
         </Show>
         <Show when={deletionFeedback() === 'pending' || deletionFeedback() === 'status-error'}>
+          <p class="mt-4 text-sm font-semibold text-slate-900">Document deleted.</p>
           <p class="mt-4 text-sm text-slate-700">Original PDF cleanup is pending.</p>
         </Show>
         <Show when={deletionFeedback() === 'status-error'}>
-          <p class="mt-2 text-sm text-red-700">Could not check original PDF cleanup. Retrying…</p>
+          <p class="mt-2 text-sm text-red-700">Could not check original PDF cleanup.</p>
+          <button
+            type="button"
+            class="mt-2 text-sm font-semibold text-sky-800 underline"
+            onClick={() => {
+              if (currentSelection) showAcceptedDeletion(currentSelection, 'pending');
+            }}
+          >
+            Retry cleanup status
+          </button>
         </Show>
         <Show when={deletionFeedback() === 'completed'}>
           <p class="mt-4 text-sm text-slate-700">Document deleted and original PDF removed.</p>

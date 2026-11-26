@@ -1,7 +1,15 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import JSON, CheckConstraint, DateTime, Index, Text, func
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    Index,
+    Text,
+    func,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -56,6 +64,27 @@ COLLECTION_ORDER = (
 CONFIRMED_UPLOAD = StoredDocument.upload_check_at.is_(None)
 
 Index("ix_documents_collection", *COLLECTION_ORDER, postgresql_where=CONFIRMED_UPLOAD)
+
+
+class UploadAttempt(Base):
+    __tablename__ = "upload_attempts"
+    __table_args__ = (
+        CheckConstraint("byte_size > 0", name="ck_upload_attempts_byte_size"),
+        CheckConstraint(
+            "content_sha256 ~ '^[0-9a-f]{64}$'",
+            name="ck_upload_attempts_content_sha256",
+        ),
+        Index("ix_upload_attempts_document_id", "document_id", unique=True),
+    )
+
+    upload_id: Mapped[UUID] = mapped_column(primary_key=True)
+    document_id: Mapped[UUID]
+    byte_size: Mapped[int] = mapped_column(BigInteger)
+    content_sha256: Mapped[str] = mapped_column(Text)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.clock_timestamp()
+    )
 
 
 class DocumentCleanup(Base):
