@@ -19,6 +19,15 @@ from sqlalchemy.types import UserDefinedType
 
 from document_schema import Base
 
+PUBLISHED_CHUNKS = """
+    FROM document_chunks AS chunk
+    JOIN document_index_jobs AS job USING (document_id)
+    JOIN documents AS document USING (document_id)
+    WHERE document.upload_check_at IS NULL
+      AND document.status = 'completed'
+      AND job.status = 'indexed'
+"""
+
 
 class IndexStatus(StrEnum):
     PENDING = "pending"

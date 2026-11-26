@@ -3,9 +3,13 @@ from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    Row,
+    case,
     create_engine,
     delete,
     func,
+    literal_column,
+    or_,
     select,
     tuple_,
     union_all,
@@ -13,15 +17,19 @@ from sqlalchemy import (
 from sqlalchemy.orm import sessionmaker
 
 from document_cursor import DocumentCursor
-from document_index_schema import IndexJob, IndexStatus
+from document_index_schema import PUBLISHED_CHUNKS, IndexJob, IndexStatus
+from document_index_store import retry_index_job
 from document_lifecycle import DocumentLifecycle, DocumentTransition, LifecycleEvent
 from document_models import (
     DeadLetter,
+    DocumentIndexSummary,
     DocumentPage,
+    DocumentRead,
     DocumentSummary,
     ExtractedDocument,
     FailedDocumentStatus,
     JobMessage,
+    LibraryReadiness,
     PdfErrorCode,
     ProcessingError,
     ProcessingStatus,
@@ -61,7 +69,7 @@ class DeletionConflict(Exception):
     pass
 
 
-_CONFIRMED_DOCUMENTS = select(
+_DOCUMENTS = select(
     StoredDocument.document_id,
     StoredDocument.filename,
     StoredDocument.byte_size,
@@ -70,8 +78,65 @@ _CONFIRMED_DOCUMENTS = select(
     StoredDocument.page_count,
     StoredDocument.error_code,
     StoredDocument.uploaded_at,
-).where(CONFIRMED_UPLOAD)
-_COLLECTION_QUERY = _CONFIRMED_DOCUMENTS.order_by(*COLLECTION_ORDER)
+)
+_CONFIRMED_DOCUMENTS = _DOCUMENTS.where(CONFIRMED_UPLOAD)
+_HAS_PUBLISHED_DOCUMENT_CHUNKS = literal_column(
+    f"EXISTS (SELECT 1 {PUBLISHED_CHUNKS} AND chunk.document_id = documents.document_id)"
+)
+_DOCUMENT_READS = _DOCUMENTS.add_columns(
+    IndexJob,
+    case(
+        (IndexJob.status == IndexStatus.INDEXED, _HAS_PUBLISHED_DOCUMENT_CHUNKS),
+        else_=False,
+    ).label("has_published_chunks"),
+).outerjoin(IndexJob, IndexJob.document_id == StoredDocument.document_id)
+_COLLECTION_QUERY = _DOCUMENT_READS.where(CONFIRMED_UPLOAD).order_by(*COLLECTION_ORDER)
+_PREPARING_DOCUMENTS = (
+    select(StoredDocument.document_id)
+    .outerjoin(IndexJob, IndexJob.document_id == StoredDocument.document_id)
+    .where(
+        CONFIRMED_UPLOAD,
+        or_(
+            StoredDocument.status.in_(
+                [ProcessingStatus.PENDING, ProcessingStatus.PROCESSING]
+            ),
+            (StoredDocument.status == ProcessingStatus.COMPLETED)
+            & IndexJob.status.in_([IndexStatus.PENDING, IndexStatus.PROCESSING]),
+        ),
+    )
+    .exists()
+)
+_LIBRARY_READINESS = select(
+    case(
+        (literal_column(f"EXISTS (SELECT 1 {PUBLISHED_CHUNKS})"), "ready"),
+        (_PREPARING_DOCUMENTS, "preparing"),
+        (
+            select(StoredDocument.document_id).where(CONFIRMED_UPLOAD).exists(),
+            "needs_attention",
+        ),
+        else_="empty",
+    )
+)
+
+
+def _document_read(row: Row) -> DocumentRead:
+    job = row.IndexJob
+    index = None
+    if job is not None and row.status == ProcessingStatus.COMPLETED:
+        if job.status == IndexStatus.INDEXED:
+            if row.has_published_chunks:
+                index = DocumentIndexSummary(status="ready", attempts=job.attempts)
+            elif job.chunk_count == 0:
+                index = DocumentIndexSummary(status="no_text", attempts=job.attempts)
+        else:
+            index = DocumentIndexSummary(
+                status=job.status,
+                attempts=job.attempts,
+                failure_token=job.dispatch_id
+                if job.status == IndexStatus.FAILED
+                else None,
+            )
+    return DocumentRead.model_validate({**row._mapping, "index": index})
 
 
 def _schedule_failure(
@@ -227,23 +292,44 @@ class DocumentStore:
                     uploaded_at=last.uploaded_at, document_id=last.document_id
                 ).encode()
             return DocumentPage(
-                items=[DocumentSummary.model_validate(row) for row in page],
+                items=[_document_read(row) for row in page],
                 next_cursor=next_cursor,
             )
 
-    def get(self, document_id: UUID) -> DocumentSummary | FailedDocumentStatus | None:
+    def get(self, document_id: UUID) -> DocumentRead | FailedDocumentStatus | None:
         with self._sessions() as session:
-            document = session.get(StoredDocument, document_id)
-            if document is None:
+            row = session.execute(
+                _DOCUMENT_READS.add_columns(
+                    StoredDocument.dispatch_id, StoredDocument.dispatch_at
+                ).where(StoredDocument.document_id == document_id)
+            ).one_or_none()
+            if row is None:
                 return None
-            summary = DocumentSummary.model_validate(document)
+            summary = _document_read(row)
             if summary.status == ProcessingStatus.FAILED:
                 return FailedDocumentStatus(
                     **summary.model_dump(),
-                    failure_token=document.dispatch_id,
-                    failure_notification_confirmed=document.dispatch_at is None,
+                    failure_token=row.dispatch_id,
+                    failure_notification_confirmed=row.dispatch_at is None,
                 )
             return summary
+
+    def library_readiness(self) -> LibraryReadiness:
+        with self._sessions() as session:
+            return LibraryReadiness(
+                status=session.execute(_LIBRARY_READINESS).scalar_one()
+            )
+
+    def retry_index(
+        self, document_id: UUID, failure_token: UUID
+    ) -> DocumentRead | None:
+        with self._sessions.begin() as session:
+            if retry_index_job(session, document_id, failure_token) is None:
+                return None
+            row = session.execute(
+                _DOCUMENT_READS.where(StoredDocument.document_id == document_id)
+            ).one()
+            return _document_read(row)
 
     def get_confirmed(self, document_id: UUID) -> DocumentSummary | None:
         with self._sessions() as session:

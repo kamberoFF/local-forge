@@ -4,15 +4,16 @@ import argparse
 import json
 import sys
 from typing import Never
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from pydantic import ValidationError
-from sqlalchemy import create_engine, delete, func, select
+from sqlalchemy import create_engine, delete, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from document_chunking import CHUNKING_REVISION
 from document_index_schema import IndexJob, IndexStatus, StoredChunk
+from document_index_store import IndexRetryConflict, retry_index_job, schedule_index_job
 from document_models import ProcessingStatus
 from document_schema import CONFIRMED_UPLOAD, StoredDocument
 from document_settings import DatabaseSettings
@@ -48,26 +49,6 @@ def _get_job(session: Session, document_id: UUID, *, lock: bool = False) -> Inde
     return job
 
 
-def _schedule(session: Session, job: IndexJob) -> None:
-    job.dispatch_at = session.execute(select(func.clock_timestamp())).scalar_one()
-    job.status = IndexStatus.PENDING
-    job.attempts = 0
-    job.dispatch_id = uuid4()
-
-
-def _retry(session: Session, document_id: UUID, failure_token: UUID) -> IndexJob:
-    job = _get_job(session, document_id, lock=True)
-    if job.status != IndexStatus.FAILED:
-        raise _IndexCommandError("Retry requires a failed indexing job.")
-    if job.dispatch_id != failure_token:
-        raise _IndexCommandError(
-            "The failure token is stale. Run status to get the current token."
-        )
-    _schedule(session, job)
-    job.error_code = None
-    return job
-
-
 def _rebuild(session: Session, document_id: UUID) -> IndexJob:
     # Match the parent-first lock order of index publication and cascading deletion.
     confirmed_document = session.scalar(
@@ -91,7 +72,7 @@ def _rebuild(session: Session, document_id: UUID) -> IndexJob:
         return job
 
     session.execute(delete(StoredChunk).where(StoredChunk.document_id == document_id))
-    _schedule(session, job)
+    schedule_index_job(session, job)
     job.chunk_count = None
     job.embedding_model = None
     job.embedding_digest = None
@@ -126,9 +107,13 @@ def main() -> int:
             with Session(engine) as session, session.begin():
                 match arguments.command:
                     case "retry":
-                        job = _retry(
+                        job = retry_index_job(
                             session, arguments.document_id, arguments.failure_token
                         )
+                        if job is None:
+                            raise _IndexCommandError(
+                                "No indexing job exists for this document."
+                            )
                     case "rebuild":
                         job = _rebuild(session, arguments.document_id)
                     case _:
@@ -136,7 +121,7 @@ def main() -> int:
                 summary = _summary(job)
         finally:
             engine.dispose()
-    except _IndexCommandError as error:
+    except (_IndexCommandError, IndexRetryConflict) as error:
         print(error, file=sys.stderr)
         return 1
     except ValidationError:

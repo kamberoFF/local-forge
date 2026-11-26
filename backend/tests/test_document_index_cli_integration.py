@@ -3,20 +3,34 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 from time import monotonic, sleep
 from uuid import uuid4
 
+import pymupdf
 import pytest
 from alembic import command
 from alembic.config import Config
+from fastapi.testclient import TestClient
+from minio import Minio
 from sqlalchemy import create_engine, func, insert, select, text, update
 
-from document_chunking import CHUNKING_REVISION
+from document_chunking import CHUNKING_REVISION, chunk_document
 from document_index_schema import IndexContract, IndexJob, StoredChunk
-from document_models import ExtractedDocument, ExtractedPage, PdfMetadata
+from document_index_store import IndexStore
+from document_models import (
+    ExtractedDocument,
+    ExtractedPage,
+    PdfErrorCode,
+    PdfMetadata,
+    ProcessingError,
+)
 from document_schema import StoredDocument
-from document_settings import DatabaseSettings
+from document_settings import DatabaseSettings, DocumentSettings, IngestionSettings
+from ingestion import get_document_storage, get_document_store
+from main import app
+from pdf_extraction import extract_pdf
 
 _BACKEND = Path(__file__).resolve().parents[1]
 _DOCUMENT_TEXT = "sentinel-private-extraction"
@@ -39,7 +53,6 @@ def index_database(monkeypatch):
         )
     engine = create_engine(settings.database_url.set(database=database_name))
     monkeypatch.setenv("POSTGRES_DB", database_name)
-    monkeypatch.delenv("MINIO_PASSWORD", raising=False)
     monkeypatch.delenv("RABBITMQ_PASSWORD", raising=False)
     monkeypatch.setenv("RABBITMQ_HOST", "127.0.0.1")
     monkeypatch.setenv("RABBITMQ_PORT", "1")
@@ -58,10 +71,12 @@ def index_database(monkeypatch):
 
 
 def _cli(*arguments, env=None):
+    cli_env = dict(os.environ if env is None else env)
+    cli_env.pop("MINIO_PASSWORD", None)
     return subprocess.run(
         [sys.executable, "-m", "document_index", *map(str, arguments)],
         cwd=_BACKEND,
-        env=env,
+        env=cli_env,
         capture_output=True,
         text=True,
         timeout=15,
@@ -193,6 +208,221 @@ def _save_failed_job(connection):
         )
     )
     return document_id, failure_token
+
+
+def test_http_search_readiness_and_publication(index_database, monkeypatch):
+    if not os.getenv("MINIO_PASSWORD"):
+        pytest.skip("requires dedicated MinIO for confirmed uploads")
+    monkeypatch.setenv("MINIO_BUCKET", f"readiness-{uuid4().hex}")
+    settings = IngestionSettings()
+    originals = Minio(
+        f"{settings.minio_host}:{settings.minio_port}",
+        access_key=settings.minio_user,
+        secret_key=settings.minio_password.get_secret_value(),
+        secure=settings.minio_secure,
+    )
+    get_document_store.cache_clear()
+    get_document_storage.cache_clear()
+    try:
+        with TestClient(app) as client:
+            _exercise_readiness(client, index_database)
+    finally:
+        get_document_store.cache_clear()
+        get_document_storage.cache_clear()
+        if originals.bucket_exists(settings.minio_bucket):
+            for original in originals.list_objects(
+                settings.minio_bucket, recursive=True
+            ):
+                originals.remove_object(settings.minio_bucket, original.object_name)
+            originals.remove_bucket(settings.minio_bucket)
+
+
+def _exercise_readiness(client, engine):
+    def library(expected):
+        response = client.get("/api/documents/readiness")
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json() == {"status": expected}
+
+    def upload(page_text):
+        with pymupdf.open() as pdf:
+            page = pdf.new_page()
+            if page_text:
+                page.insert_text((72, 72), page_text)
+            data = pdf.tobytes()
+        accepted = client.post("/api/documents", files={"file": ("fixture.pdf", data)})
+        assert accepted.status_code == 202, accepted.text
+        return accepted.headers["location"]
+
+    def check(status_path, extraction_status, index_status=None, attempts=None):
+        detail = client.get(status_path)
+        assert detail.status_code == 200, detail.text
+        summary = detail.json()
+        listed = client.get("/api/documents").json()["items"]
+        assert next(
+            row for row in listed if row["document_id"] == summary["document_id"]
+        ) == {
+            key: value
+            for key, value in summary.items()
+            if key not in {"failure_token", "failure_notification_confirmed"}
+        }
+        assert summary["status"] == extraction_status
+        if index_status is None:
+            assert summary["index"] is None
+        else:
+            assert summary["index"]["status"] == index_status
+            if attempts is not None:
+                assert summary["index"]["attempts"] == attempts
+        return summary
+
+    def extract(status_path, *, exercise_retry=False):
+        message = store.reserve_dispatch()
+        assert str(message.document_id) == status_path.rsplit("/", 1)[1]
+        claimed = store.claim(message, timedelta(seconds=30))
+        assert claimed is not None
+        check(status_path, "processing")
+        if exercise_retry:
+            store.finish(message, ProcessingError.UNAVAILABLE)
+            assert check(status_path, "pending")["attempts"] == 1
+            with engine.begin() as connection:
+                connection.execute(
+                    update(StoredDocument)
+                    .where(StoredDocument.document_id == message.document_id)
+                    .values(dispatch_at=func.clock_timestamp())
+                )
+            message = store.reserve_dispatch()
+            assert store.claim(message, timedelta(seconds=30))
+        document = extract_pdf(
+            storage.load(message.document_id, claimed.byte_size),
+            document_id=message.document_id,
+            filename=claimed.filename,
+            limits=DocumentSettings().limits,
+        )
+        store.finish(message, document)
+        check(status_path, "completed", "pending", 0)
+        return document
+
+    def claim_index():
+        message = indexes.reserve_dispatch()
+        assert indexes.claim(message, timedelta(seconds=30))
+        return message
+
+    store = get_document_store()
+    storage = get_document_storage()
+    indexes = IndexStore(DatabaseSettings())
+    library("empty")
+    first = upload("A searchable ledger")
+    assert check(first, "pending")["attempts"] == 0
+    library("preparing")
+    document = extract(first, exercise_retry=True)
+    message = claim_index()
+    check(first, "completed", "processing", 1)
+    assert indexes.fail(message, _ERROR_CODE, retryable=True)
+    check(first, "completed", "pending", 1)
+    with engine.begin() as connection:
+        connection.execute(
+            update(IndexJob)
+            .where(IndexJob.document_id == document.document_id)
+            .values(dispatch_at=func.clock_timestamp())
+        )
+    message = claim_index()
+    chunks = chunk_document(document)
+    assert indexes.prepare_contract(message, "a" * 64)
+    assert indexes.publish(
+        message, chunks, [(1.0,) + (0.0,) * 767] * len(chunks), "a" * 64
+    )
+    check(first, "completed", "ready", 2)
+
+    blank = upload("")
+    extract(blank)
+    assert indexes.publish(claim_index(), [], [], "a" * 64)
+    check(blank, "completed", "no_text", 1)
+    assert client.get(f"{blank}/extraction").status_code == 200
+    newer = client.get("/api/documents?limit=1").json()
+    assert newer["items"][0]["document_id"] == blank.rsplit("/", 1)[1]
+    older = client.get(
+        "/api/documents", params={"limit": 1, "cursor": newer["next_cursor"]}
+    )
+    assert older.json()["items"][0]["index"]["status"] == "ready"
+    library("ready")
+    assert client.delete(first).status_code == 202
+    library("needs_attention")
+
+    failed = upload("invalid extraction fixture")
+    message = store.reserve_dispatch()
+    assert store.claim(message, timedelta(seconds=30))
+    store.finish(message, PdfErrorCode.INVALID)
+    assert check(failed, "failed")["error_code"] == "invalid"
+    with engine.begin() as connection:
+        unavailable = _save_extraction(connection)
+    check(f"/api/documents/{unavailable}", "completed")
+    library("needs_attention")
+
+
+def test_http_index_retry_converges_with_repeats_and_deletion(index_database):
+    get_document_store.cache_clear()
+    try:
+        with index_database.begin() as connection:
+            document, token = _save_failed_job(connection)
+            deleted, deleted_token = _save_failed_job(connection)
+
+        with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as workers:
+            path = f"/api/documents/{document}"
+            detail = client.get(path).json()
+            assert detail["index"]["status"] == "failed"
+            assert detail["index"]["failure_token"] == str(token)
+
+            def retry(target, failure_token):
+                return client.post(
+                    f"/api/documents/{target}/retry-index",
+                    json={"failure_token": str(failure_token)},
+                )
+
+            assert retry(document, uuid4()).status_code == 409
+            results = list(workers.map(lambda _: retry(document, token), range(2)))
+            assert sorted(result.status_code for result in results) == [202, 409]
+            accepted = next(
+                result.json() for result in results if result.status_code == 202
+            )
+            assert accepted["index"] == {
+                "status": "pending",
+                "attempts": 0,
+                "failure_token": None,
+            }
+            assert retry(document, token).status_code == 409
+            assert client.get(path).json() == accepted
+
+            with index_database.begin() as lock:
+                lock.execute(
+                    select(StoredDocument.document_id)
+                    .where(StoredDocument.document_id == deleted)
+                    .with_for_update()
+                ).one()
+                deletion = workers.submit(client.delete, f"/api/documents/{deleted}")
+                racing_retry = workers.submit(retry, deleted, deleted_token)
+                deadline = monotonic() + 2
+                with index_database.connect().execution_options(
+                    isolation_level="AUTOCOMMIT"
+                ) as observer:
+                    while (
+                        observer.scalar(
+                            text(
+                                "SELECT count(*) FROM pg_stat_activity "
+                                "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                            )
+                        )
+                        < 2
+                    ):
+                        assert monotonic() < deadline, (
+                            "Both requests must wait on deletion"
+                        )
+                        sleep(0.02)
+            assert racing_retry.result().status_code in {202, 404}
+            assert deletion.result().status_code == 202
+            assert retry(deleted, deleted_token).status_code == 404
+            assert client.get(f"/api/documents/{deleted}").status_code == 404
+    finally:
+        get_document_store.cache_clear()
 
 
 @pytest.mark.parametrize(

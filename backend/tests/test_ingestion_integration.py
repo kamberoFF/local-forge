@@ -545,6 +545,7 @@ def test_collection_pages_tied_and_undated_uploads_during_new_upload(services):
                     "attempts",
                     "page_count",
                     "error_code",
+                    "index",
                 }
                 collected.append(summary["document_id"])
             if page["next_cursor"] is None:

@@ -94,7 +94,17 @@ class DocumentSummary(BaseModel):
     error_code: PdfErrorCode | ProcessingError | None
 
 
-class FailedDocumentStatus(DocumentSummary):
+class DocumentIndexSummary(BaseModel):
+    status: Literal["pending", "processing", "failed", "ready", "no_text"]
+    attempts: int
+    failure_token: UUID | None = None
+
+
+class DocumentRead(DocumentSummary):
+    index: DocumentIndexSummary | None = None
+
+
+class FailedDocumentStatus(DocumentRead):
     status: Literal[ProcessingStatus.FAILED]
     error_code: PdfErrorCode | ProcessingError
     failure_token: UUID
@@ -102,8 +112,12 @@ class FailedDocumentStatus(DocumentSummary):
 
 
 class DocumentPage(BaseModel):
-    items: list[DocumentSummary]
+    items: list[DocumentRead]
     next_cursor: str | None
+
+
+class LibraryReadiness(BaseModel):
+    status: Literal["empty", "preparing", "needs_attention", "ready"]
 
 
 class DocumentDeletionPending(BaseModel):

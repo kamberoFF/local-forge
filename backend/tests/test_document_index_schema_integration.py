@@ -228,6 +228,7 @@ def test_extraction_request_migration_keeps_existing_status_and_sets_start_on_re
             "attempts": 1,
             "page_count": None,
             "error_code": "invalid",
+            "index": None,
             "failure_token": str(token),
             "failure_notification_confirmed": True,
         }

@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import create_engine, func, insert, select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
@@ -7,14 +7,53 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from document_chunking import CHUNKING_REVISION, DocumentChunk
 from document_index_schema import IndexContract, IndexJob, IndexStatus, StoredChunk
-from document_models import JobMessage
-from document_schema import StoredDocument
+from document_models import JobMessage, ProcessingStatus
+from document_schema import CONFIRMED_UPLOAD, StoredDocument
 from document_settings import DatabaseSettings
 from ollama_embeddings import EMBEDDING_MODEL, MAX_EMBEDDING_BATCH_SIZE
 
 _MAX_ATTEMPTS = 3
 _DISPATCH_RESERVATION = timedelta(seconds=30)
 INTERRUPTED = "indexing_interrupted"
+
+
+class IndexRetryConflict(Exception):
+    pass
+
+
+def schedule_index_job(session: Session, job: IndexJob) -> None:
+    job.dispatch_at = _database_time(session)
+    job.status = IndexStatus.PENDING
+    job.attempts = 0
+    job.dispatch_id = uuid4()
+
+
+def retry_index_job(
+    session: Session, document_id: UUID, failure_token: UUID
+) -> IndexJob | None:
+    # Publication and deletion also acquire the document lock before the job lock.
+    document = session.scalar(
+        select(StoredDocument)
+        .where(StoredDocument.document_id == document_id, CONFIRMED_UPLOAD)
+        .with_for_update()
+    )
+    if document is None:
+        return None
+    job = session.get(IndexJob, document_id, with_for_update=True)
+    if job is None:
+        raise IndexRetryConflict("No indexing job exists for this document.")
+    if (
+        document.status != ProcessingStatus.COMPLETED
+        or job.status != IndexStatus.FAILED
+    ):
+        raise IndexRetryConflict("Retry requires a failed indexing job.")
+    if job.dispatch_id != failure_token:
+        raise IndexRetryConflict(
+            "The failure token is stale. Run status to get the current token."
+        )
+    schedule_index_job(session, job)
+    job.error_code = None
+    return job
 
 
 def _database_time(session: Session) -> datetime:

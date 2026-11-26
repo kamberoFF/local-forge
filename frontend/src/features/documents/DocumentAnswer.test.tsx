@@ -55,8 +55,12 @@ function answerStream() {
   };
 }
 
-function stubApi(request: (path: string, init: RequestInit) => Response | Promise<Response>) {
-  const fetchDocument = vi.fn(async (path: string, init: RequestInit) => request(path, init));
+function stubApi(
+  request: (path: string, init: RequestInit) => Response | Promise<Response>,
+  readiness = () => Response.json({ status: 'ready' }),
+) {
+  const fetchDocument = vi.fn(async (path: string, init: RequestInit) =>
+    path === '/api/documents/readiness' ? readiness() : request(path, init));
   vi.stubGlobal('fetch', fetchDocument);
   return fetchDocument;
 }
@@ -70,7 +74,9 @@ async function ask(view: ReturnType<typeof renderApp>, question: string) {
   fireEvent.input(await view.findByRole('textbox', { name: 'Question' }), {
     target: { value: question },
   });
-  fireEvent.click(view.getByRole('button', { name: 'Ask documents' }));
+  const submit = view.getByRole('button', { name: 'Ask PDFs' });
+  await waitFor(() => expect(submit).toBeEnabled());
+  fireEvent.click(submit);
 }
 
 afterEach(() => {
@@ -79,6 +85,33 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
+
+test('gates Ask PDFs on library readiness and marks the last status stale after a failed check', async () => {
+  const statuses = ['empty', 'preparing', 'needs_attention', 'ready'];
+  const fetchDocument = stubApi(
+    () => Response.json({}, { status: 404 }),
+    () => {
+      const status = statuses.shift();
+      return status ? Response.json({ status }) : Response.json({}, { status: 503 });
+    },
+  );
+  const view = renderApp();
+  const submit = await view.findByRole('button', { name: 'Ask PDFs' });
+  expect(await view.findByRole('link', { name: 'Upload a PDF' })).toHaveAttribute('href', '/#upload-heading');
+  expect(submit).toBeDisabled();
+  expect(await view.findByText('PDFs are being prepared for search.', {}, { timeout: 6500 })).toBeInTheDocument();
+  expect(submit).toBeDisabled();
+  expect(await view.findByText('Your PDFs need attention before they can answer questions.', {}, { timeout: 3000 })).toBeInTheDocument();
+  expect(submit).toBeDisabled();
+  await waitFor(() => expect(submit).toBeEnabled(), { timeout: 6500 });
+  const retry = await view.findByRole('button', { name: 'Retry readiness check' }, { timeout: 6500 });
+  expect(view.getByText('Last known readiness is stale.')).toBeInTheDocument();
+  expect(submit).toBeDisabled();
+  statuses.push('ready');
+  fireEvent.click(retry);
+  await waitFor(() => expect(submit).toBeEnabled());
+  expect(fetchDocument.mock.calls.every(([path]) => path === '/api/documents/readiness')).toBe(true);
+}, 25_000);
 
 test('renders each complete cited paragraph during streaming and keeps labels inert', async () => {
   const narrowed = { ...citation, highlight_start_offset: 6, highlight_end_offset: 21 };
@@ -146,7 +179,7 @@ test('cancels the request, marks the existing answer incomplete, and ignores lat
   expect(await view.findByText(paragraph.text)).toBeInTheDocument();
   fireEvent.click(view.getByRole('button', { name: 'Cancel' }));
 
-  expect(fetchDocument.mock.calls[0]?.[1].signal?.aborted).toBe(true);
+  expect(fetchDocument.mock.calls.find(([path]) => path === '/api/documents/ask')?.[1].signal?.aborted).toBe(true);
   expect(await view.findByRole('alert')).toHaveTextContent('Answer incomplete. Request canceled.');
   expect(view.getByText(paragraph.text)).toBeInTheDocument();
   expect(view.getByRole('link', { name: `[1] ${citation.filename} · Page 2` })).toHaveTextContent('[1]');
@@ -173,10 +206,10 @@ test('aborts a pending request when leaving the ask route', async () => {
   );
   const view = renderApp();
   await ask(view, 'Leave during this request');
-  fireEvent.click(view.getByRole('link', { name: 'Home' }), { button: 0 });
+  fireEvent.click(view.getByRole('link', { name: 'Documents' }), { button: 0 });
   expect(await view.findByRole('heading', { name: 'Documents' })).toBeInTheDocument();
   await waitFor(() => {
-    expect(fetchDocument.mock.calls[0]?.[1].signal?.aborted).toBe(true);
+    expect(fetchDocument.mock.calls.find(([path]) => path === '/api/documents/ask')?.[1].signal?.aborted).toBe(true);
   });
   await stream.close();
 });

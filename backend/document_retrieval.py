@@ -9,7 +9,7 @@ from sqlalchemy import Text, bindparam, create_engine, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from document_index_schema import IndexContract, StoredChunk, Vector
+from document_index_schema import PUBLISHED_CHUNKS, IndexContract, StoredChunk, Vector
 from document_schema import StoredDocument
 from document_settings import DatabaseSettings
 from ollama_embeddings import (
@@ -23,20 +23,12 @@ from ollama_embeddings import (
 _CANDIDATE_LIMIT = 20
 _RESULT_LIMIT = 5
 _RRF_K = 60
-_PUBLISHED_CHUNKS = """
-    FROM document_chunks AS chunk
-    JOIN document_index_jobs AS job USING (document_id)
-    JOIN documents AS document USING (document_id)
-    WHERE document.upload_check_at IS NULL
-      AND document.status = 'completed'
-      AND job.status = 'indexed'
-"""
-_HAS_PUBLISHED_CHUNKS = text(f"SELECT EXISTS (SELECT 1 {_PUBLISHED_CHUNKS})")
+_HAS_PUBLISHED_CHUNKS = text(f"SELECT EXISTS (SELECT 1 {PUBLISHED_CHUNKS})")
 # Keep the inner ordering to just the cosine operator so PostgreSQL can use HNSW.
 _VECTOR_SQL = f"""
     SELECT chunk_id FROM (
         SELECT chunk.chunk_id, chunk.embedding <=> :embedding AS distance
-        {_PUBLISHED_CHUNKS}
+        {PUBLISHED_CHUNKS}
         ORDER BY distance
         LIMIT {_CANDIDATE_LIMIT}
     ) AS nearest
@@ -51,7 +43,7 @@ _LEXICAL_SQL = f"""
         FROM unnest(tsvector_to_array(to_tsvector('simple', :question))) AS lexemes(term)
     )
     SELECT chunk.chunk_id
-    {_PUBLISHED_CHUNKS}
+    {PUBLISHED_CHUNKS}
       AND (SELECT terms FROM search) IS NOT NULL
       AND to_tsvector('simple', chunk.chunk_text) @@ (SELECT terms FROM search)
     ORDER BY ts_rank(to_tsvector('simple', chunk.chunk_text), (SELECT terms FROM search)) DESC,

@@ -26,15 +26,18 @@ from pydantic import BeforeValidator, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from document_cursor import DocumentCursor
+from document_index_store import IndexRetryConflict
 from document_lifecycle import DocumentLifecycle, DocumentTransition, LifecycleService
 from document_metrics import DocumentMetrics, UploadOutcome
 from document_models import (
     DocumentDeletionPending,
     DocumentPage,
+    DocumentRead,
     DocumentSummary,
     ExtractedDocument,
     ExtractedPage,
     FailedDocumentStatus,
+    LibraryReadiness,
     ReplayRequest,
 )
 from document_preview import (
@@ -216,18 +219,61 @@ def create_ingestion_router(settings: DocumentSettings) -> APIRouter:
         route_class_override=_NoStoreRoute,
     )
 
-    @router.get("/{document_id}")
+    def library_readiness() -> LibraryReadiness:
+        try:
+            return get_document_store().library_readiness()
+        except (ValidationError, SQLAlchemyError) as exc:
+            raise _service_unavailable(exc) from exc
+
+    router.add_api_route(
+        "/readiness",
+        library_readiness,
+        methods=["GET"],
+        route_class_override=_NoStoreRoute,
+    )
+
     def document_status(
-        document_id: UUID, response: Response
-    ) -> FailedDocumentStatus | DocumentSummary:
+        document_id: UUID,
+    ) -> FailedDocumentStatus | DocumentRead:
         try:
             summary = get_document_store().get(document_id)
         except (ValidationError, SQLAlchemyError) as exc:
             raise _service_unavailable(exc) from exc
         if summary is None:
             raise HTTPException(status_code=404, detail="Document not found.")
-        response.headers["Cache-Control"] = "no-store"
         return summary
+
+    router.add_api_route(
+        "/{document_id}",
+        document_status,
+        methods=["GET"],
+        route_class_override=_NoStoreRoute,
+    )
+
+    def retry_index(
+        document_id: UUID, retry: ReplayRequest, request: Request
+    ) -> DocumentRead:
+        _require_same_origin(request)
+        try:
+            summary = get_document_store().retry_index(document_id, retry.failure_token)
+        except IndexRetryConflict as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="This failure is no longer eligible for indexing retry.",
+            ) from exc
+        except (ValidationError, SQLAlchemyError) as exc:
+            raise _service_unavailable(exc) from exc
+        if summary is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        return summary
+
+    router.add_api_route(
+        "/{document_id}/retry-index",
+        retry_index,
+        methods=["POST"],
+        status_code=202,
+        route_class_override=_NoStoreRoute,
+    )
 
     @router.delete(
         "/{document_id}",

@@ -7,9 +7,6 @@ export default function Home() {
       <Title>Documents | Local Forge</Title>
       <div class="mx-auto max-w-2xl">
         <h1 class="text-4xl font-bold tracking-tight">Documents</h1>
-        <p class="mt-3 text-slate-600">
-          Upload a PDF to extract its text and page references.
-        </p>
         <DocumentUpload />
       </div>
     </main>

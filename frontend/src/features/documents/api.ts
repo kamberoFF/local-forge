@@ -1,13 +1,24 @@
 export const documentsPath = '/api/documents';
 const documentIdPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
+type DocumentId = string & { readonly __brand: 'DocumentId' };
+type IndexFailureToken = string & { readonly __brand: 'IndexFailureToken' };
+
+export type IndexRetryRequest = { document_id: DocumentId; failure_token: IndexFailureToken };
+
+export type DocumentIndex =
+  | { status: 'pending' | 'processing' | 'ready' | 'no_text'; attempts: number }
+  | { status: 'failed'; attempts: number; failure_token: IndexFailureToken };
+
+export type LibraryReadiness = 'empty' | 'preparing' | 'needs_attention' | 'ready';
+
 export type DocumentSummary = {
-  document_id: string;
+  document_id: DocumentId;
   filename: string | null;
   attempts: number;
 } & (
   | { status: 'pending' | 'processing' }
-  | { status: 'completed'; page_count: number }
+  | { status: 'completed'; page_count: number; index: DocumentIndex | null }
   | { status: 'failed'; error_code: string }
 );
 
@@ -32,7 +43,11 @@ export class DocumentApiError extends Error {
   }
 }
 
-export function isDocumentId(value: string): boolean {
+export function isDocumentId(value: string): value is DocumentId {
+  return documentIdPattern.test(value);
+}
+
+function isIndexFailureToken(value: string): value is IndexFailureToken {
   return documentIdPattern.test(value);
 }
 
@@ -91,6 +106,24 @@ export async function getPageText(page: DocumentPageReference, signal: AbortSign
   throw new Error('The server returned invalid page text.');
 }
 
+function parseIndex(value: unknown): DocumentIndex | null {
+  if (value === null || value === undefined) return null;
+  if (
+    typeof value === 'object' && 'status' in value && 'attempts' in value &&
+    typeof value.attempts === 'number' && Number.isSafeInteger(value.attempts) && value.attempts >= 0
+  ) {
+    const { status, attempts } = value;
+    if (status === 'pending' || status === 'processing' || status === 'ready' || status === 'no_text') {
+      return { status, attempts };
+    }
+    if (
+      status === 'failed' && 'failure_token' in value &&
+      typeof value.failure_token === 'string' && isIndexFailureToken(value.failure_token)
+    ) return { status, attempts, failure_token: value.failure_token };
+  }
+  throw new Error('The server returned an invalid indexing status.');
+}
+
 function parseSummary(value: unknown): DocumentSummary {
   if (
     typeof value === 'object' &&
@@ -117,7 +150,10 @@ function parseSummary(value: unknown): DocumentSummary {
       Number.isInteger(value.page_count) &&
       value.page_count > 0
     ) {
-      return { ...summary, status, page_count: value.page_count };
+      return {
+        ...summary, status, page_count: value.page_count,
+        index: parseIndex('index' in value ? value.index : null),
+      };
     }
     if (
       status === 'failed' &&
@@ -215,6 +251,34 @@ export async function listDocuments(
     return { items: value.items.map(parseSummary), next_cursor: value.next_cursor };
   }
   throw new Error('The server returned an invalid document page.');
+}
+
+export async function getLibraryReadiness(signal: AbortSignal): Promise<LibraryReadiness> {
+  const value = await request(`${documentsPath}/readiness`, { cache: 'no-store' }, signal);
+  if (typeof value === 'object' && value !== null && 'status' in value) {
+    const { status } = value;
+    if (status === 'empty' || status === 'preparing' || status === 'needs_attention' || status === 'ready') {
+      return status;
+    }
+  }
+  throw new Error('The server returned invalid library readiness.');
+}
+
+export async function retryIndex(retry: IndexRetryRequest, signal: AbortSignal) {
+  const summary = parseSummary(await request(
+    `${documentsPath}/${encodeURIComponent(retry.document_id)}/retry-index`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ failure_token: retry.failure_token }),
+    },
+    signal,
+  ));
+  if (
+    summary.document_id !== retry.document_id || summary.status !== 'completed' ||
+    summary.index?.status !== 'pending'
+  ) throw new Error('The server returned an invalid indexing retry confirmation.');
+  return summary;
 }
 
 export async function uploadPdf(

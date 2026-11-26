@@ -232,20 +232,23 @@ test('uploads a PDF, follows its persisted status, and preserves the link', asyn
   let uploaded = false;
   let statusChecks = 0;
   const completed = { ...document, status: 'completed', attempts: 1, page_count: 2 };
+  const statuses = [
+    { ...document, status: 'processing', attempts: 1 },
+    { ...completed, index: { status: 'pending', attempts: 0 } },
+    { ...completed, index: { status: 'pending', attempts: 1 } },
+    { ...completed, index: { status: 'processing', attempts: 2 } },
+    { ...completed, index: { status: 'ready', attempts: 2 } },
+  ];
   const fetchDocument = stubDocuments((path, init) => {
     if (init.method === 'POST') {
       uploaded = true;
       return Response.json({ ...document, status: 'pending' }, { status: 202 });
     }
     if (path === statusPath) {
-      return Response.json(
-        ++statusChecks === 1
-          ? { ...document, status: 'processing', attempts: 1 }
-          : completed,
-      );
+      return Response.json(statuses[statusChecks++]);
     }
     return Response.json({
-      items: uploaded ? [completed] : [],
+      items: uploaded ? [statuses[0]] : [],
       next_cursor: null,
     });
   });
@@ -265,7 +268,7 @@ test('uploads a PDF, follows its persisted status, and preserves the link', asyn
       fireEvent.submit(view.getByRole('form', { name: 'Upload a PDF' }));
 
       const status = await view.findByRole('region', { name: 'Processing status' });
-      expect(await within(status).findByText('Processing')).toBeInTheDocument();
+      expect(await within(status).findByText('Extracting text')).toBeInTheDocument();
       expect(
         await within(status).findByText('2 pages extracted', {}, { timeout: 3000 }),
       ).toBeInTheDocument();
@@ -275,13 +278,113 @@ test('uploads a PDF, follows its persisted status, and preserves the link', asyn
       const collection = view.getByRole('region', { name: 'Saved documents' });
       expect(await within(collection).findByRole('link', { name: 'sample.pdf' }))
         .toBeInTheDocument();
+      for (const label of ['Queued for indexing', 'Queued for indexing · Waiting to retry', 'Preparing for search', 'Ready for questions']) {
+        expect(await within(status).findByText(label, {}, { timeout: 3000 })).toBeInTheDocument();
+        expect(await within(collection).findByText(label)).toBeInTheDocument();
+      }
+      expect(within(status).getByRole('link', { name: 'Open Ask' })).toHaveAttribute('href', '/ask');
       expect(fetchDocument.mock.calls.filter(([path]) => path === statusPath))
-        .toHaveLength(2);
+        .toHaveLength(statuses.length);
     },
     { scenario: 'document-upload' },
   );
 
   expectNoDiagnostics(artifact);
+}, 12_000);
+
+test('refreshes a saved row through indexing without making individual status requests', async () => {
+  const completed = { ...document, status: 'completed', page_count: 1 };
+  const ready = { ...completed, index: { status: 'ready', attempts: 1 } };
+  let calls = 0;
+  const fetchDocument = stubDocuments((path) => {
+    if (path !== collectionPath) return Response.json({}, { status: 404 });
+    const summary = ++calls === 1
+      ? { ...completed, index: { status: 'processing', attempts: 1 } }
+      : ready;
+    return Response.json({ items: [summary], next_cursor: null });
+  });
+  const view = renderDocuments();
+  const collection = await view.findByRole('region', { name: 'Saved documents' });
+  expect(await within(collection).findByText('Preparing for search')).toBeInTheDocument();
+  expect(await within(collection).findByText('Ready for questions', {}, { timeout: 3000 })).toBeInTheDocument();
+  expect(fetchDocument.mock.calls.some(([path]) => path === statusPath)).toBe(false);
+});
+
+test.each(['library', 'document'])('labels stale %s readiness and lets the user retry it', async (source) => {
+  if (source === 'document') window.history.replaceState(null, '', `/?document=${id}`);
+  const completed = { ...document, status: 'completed', page_count: 1 };
+  const preparing = { ...completed, index: { status: 'processing', attempts: 1 } };
+  const ready = { ...completed, index: { status: 'ready', attempts: 1 } };
+  const monitoredPath = source === 'library' ? collectionPath : statusPath;
+  let monitoredReads = 0;
+  let available = false;
+  stubDocuments((path) => {
+    if (path === monitoredPath && ++monitoredReads > 1 && !available) {
+      return Response.json({}, { status: 503 });
+    }
+    const summary = available ? ready : preparing;
+    return Response.json(path === statusPath ? summary : { items: [summary], next_cursor: null });
+  });
+  const view = renderDocuments();
+  const library = await view.findByRole('region', { name: 'Saved documents' });
+  expect(await within(library).findByText('Preparing for search')).toBeInTheDocument();
+  const retry = await view.findByRole('button', { name: `Retry ${source} readiness` }, { timeout: 3000 });
+  expect(within(library).getByText('Preparing for search · Stale')).toBeInTheDocument();
+  if (source === 'document') expect(view.getByText('Last known readiness is stale.')).toBeInTheDocument();
+  available = true;
+  fireEvent.click(retry);
+  expect(await within(library).findByText('Ready for questions')).toBeInTheDocument();
+});
+
+test('marks a saved row stale when its first detail read fails', async () => {
+  window.history.replaceState(null, '', `/?document=${id}`);
+  const ready = {
+    ...document, status: 'completed', page_count: 1, index: { status: 'ready', attempts: 1 },
+  };
+  stubDocuments((path) => path === statusPath
+    ? Response.json({}, { status: 503 })
+    : Response.json({ items: [ready], next_cursor: null }));
+  const view = renderDocuments();
+  expect(await view.findByText('Ready for questions · Stale')).toBeInTheDocument();
+  expect(view.getByRole('button', { name: 'Retry document readiness' })).toBeInTheDocument();
+});
+
+test('distinguishes a failed index, a textless PDF, and an unavailable index', async () => {
+  window.history.replaceState(null, '', `/?document=${id}`);
+  const completed = { ...document, status: 'completed', page_count: 1 };
+  const indexed = (status: string) => ({ ...completed, index: { status, attempts: 3 } });
+  let current: object = { ...completed, index: { status: 'failed', attempts: 3, failure_token: failureToken } };
+  let retryCount = 0;
+  const fetchDocument = stubDocuments((path, init) => {
+    if (path === statusPath) return Response.json(current);
+    if (path === `${statusPath}/retry-index` && init.method === 'POST') {
+      retryCount++;
+      current = indexed('no_text');
+      return Response.json({}, { status: 409 });
+    }
+    return Response.json({
+      items: [current, { ...completed, document_id: 'c4e6f252-9e9e-4c9c-8d94-7f21abe233e8', filename: 'old.pdf' }],
+      next_cursor: null,
+    });
+  });
+
+  const view = renderDocuments();
+  const details = await view.findByRole('region', { name: 'Processing status' });
+  const library = view.getByRole('region', { name: 'Saved documents' });
+  expect(within(details).getByText('Indexing failed')).toBeInTheDocument();
+  expect(within(library).getByText('Index unavailable')).toBeInTheDocument();
+  const retry = within(details).getByRole('button', { name: 'Retry indexing' });
+  fireEvent.click(retry);
+  fireEvent.click(retry);
+  expect(await view.findByText('Upload a PDF with extractable text to ask questions about it.')).toBeInTheDocument();
+  expect(within(library).getByText('No searchable text')).toBeInTheDocument();
+  expect(view.getByRole('link', { name: 'Open extraction JSON' })).toBeInTheDocument();
+  expect(view.getByRole('link', { name: 'Open PDF preview' })).toHaveAttribute('href', `/documents/${id}/pages/1`);
+  expect(fetchDocument).toHaveBeenCalledWith(`${statusPath}/retry-index`, expect.objectContaining({
+    method: 'POST',
+    body: JSON.stringify({ failure_token: failureToken }),
+  }));
+  expect(retryCount).toBe(1);
 });
 
 test('opens a saved status URL and displays an extraction failure', async () => {
@@ -375,7 +478,7 @@ test('checks notification status, prevents duplicate replay, and follows the sam
 
   expect(await view.findByRole('link', { name: 'Open extraction JSON' })).toBeInTheDocument();
   const collection = view.getByRole('region', { name: 'Saved documents' });
-  expect(within(collection).getByText('Completed · 1 page')).toBeInTheDocument();
+  expect(within(collection).getByText('Index unavailable')).toBeInTheDocument();
   expect(window.location.search).toBe(`?document=${id}`);
 });
 
@@ -434,7 +537,7 @@ test('updates the replayed row after another document is selected', async () => 
   finished = true;
 
   const collection = view.getByRole('region', { name: 'Saved documents' });
-  expect(await within(collection).findByText('Completed · 1 page', {}, { timeout: 3000 }))
+  expect(await within(collection).findByText('Index unavailable', {}, { timeout: 3000 }))
     .toBeInTheDocument();
   expect(within(status).getByText('other.pdf')).toBeInTheDocument();
   expect(window.location.search).toBe(`?document=${otherId}`);
@@ -474,5 +577,5 @@ test('keeps a completed replay status when an older collection response arrives 
   finishPage(Response.json({ items: [failedDocument], next_cursor: null }));
 
   const collection = view.getByRole('region', { name: 'Saved documents' });
-  expect(await within(collection).findByText('Completed · 1 page')).toBeInTheDocument();
+  expect(await within(collection).findByText('Index unavailable')).toBeInTheDocument();
 });
