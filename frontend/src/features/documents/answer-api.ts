@@ -1,5 +1,6 @@
 import { DocumentApiError, documentsPath, isDocumentId, parseDocumentPage } from './api';
 import type { DocumentPageReference } from './api';
+import { readNdjson } from '../../ndjson';
 
 type Citation = DocumentPageReference & {
   chunkId: string;
@@ -17,6 +18,8 @@ type AnswerEvent =
   | AnswerParagraph
   | { type: 'done'; outcome: 'answered' | 'insufficient_evidence' }
   | { type: 'error' };
+
+type ProgressStage = 'retrieving' | 'preparing';
 
 function parseCitation(value: unknown): Citation {
   if (
@@ -59,10 +62,14 @@ function parseCitation(value: unknown): Citation {
   throw new Error('The server returned an invalid citation.');
 }
 
-function parseEvent(line: string): AnswerEvent {
-  const value: unknown = JSON.parse(line);
+function parseEvent(value: unknown): AnswerEvent | { type: 'progress'; stage: ProgressStage } {
   if (typeof value === 'object' && value !== null && 'type' in value) {
     switch (value.type) {
+      case 'progress':
+        if ('stage' in value && (value.stage === 'retrieving' || value.stage === 'preparing')) {
+          return { type: 'progress', stage: value.stage };
+        }
+        break;
       case 'paragraph':
         if (
           'text' in value &&
@@ -105,10 +112,14 @@ function parseEvent(line: string): AnswerEvent {
 export async function* askDocuments(
   question: string,
   signal: AbortSignal,
+  onProgress?: (stage: ProgressStage) => void,
 ): AsyncGenerator<AnswerEvent> {
   const response = await fetch(`${documentsPath}/ask`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(onProgress ? { 'X-Answer-Progress': '1' } : {}),
+    },
     body: JSON.stringify({ question }),
     signal,
   }).catch(() => {
@@ -117,37 +128,22 @@ export async function* askDocuments(
   if (!response.ok) {
     throw new DocumentApiError('Could not start an answer. Try again.', response.status);
   }
-  if (
-    response.headers.get('Content-Type')?.split(';')[0]?.trim().toLowerCase() !==
-      'application/x-ndjson' ||
-    !response.body
-  ) {
-    throw new Error('The server did not return an answer stream.');
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  let pending = '';
+  let progress: ProgressStage | undefined;
   let hasParagraph = false;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const lines = (pending + decoder.decode(value, { stream: true })).split('\n');
-      pending = lines.pop() ?? '';
-      for (const line of lines) {
-        const event = parseEvent(line);
-        if (event.type === 'done' && (event.outcome === 'answered') !== hasParagraph) {
-          throw new Error('The answer outcome did not match its paragraphs.');
-        }
-        yield event;
-        if (event.type !== 'paragraph') return;
-        hasParagraph = true;
-      }
+  for await (const record of readNdjson(response, signal)) {
+    const event = parseEvent(record);
+    if (event.type === 'progress') {
+      const expected = progress === undefined ? 'retrieving' : progress === 'retrieving' ? 'preparing' : undefined;
+      if (!onProgress || hasParagraph || event.stage !== expected) throw new Error('Unexpected answer progress.');
+      progress = event.stage;
+      onProgress(progress);
+      continue;
     }
-    throw new Error('The answer stream ended without an outcome.');
-  } finally {
-    void reader.cancel().catch(() => {});
-    reader.releaseLock();
+    if (event.type === 'done' && (event.outcome === 'answered') !== hasParagraph) {
+      throw new Error('The answer outcome did not match its paragraphs.');
+    }
+    yield event;
+    if (event.type !== 'paragraph') return;
+    hasParagraph = true;
   }
 }

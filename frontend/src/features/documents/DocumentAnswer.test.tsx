@@ -1,6 +1,7 @@
 import { captureArtifact, expectNoDiagnostics } from '@solidjs/diagnostics';
-import { cleanup, fireEvent, render, waitFor } from '@solidjs/testing-library';
-import { afterEach, expect, test, vi } from 'vitest';
+import { cleanup, fireEvent, render, waitFor, within } from '@solidjs/testing-library';
+import { IDBFactory, IDBObjectStore } from 'fake-indexeddb';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import App from '../../App';
 
@@ -79,6 +80,8 @@ async function ask(view: ReturnType<typeof renderApp>, question: string) {
   fireEvent.click(submit);
 }
 
+beforeEach(() => vi.stubGlobal('indexedDB', new IDBFactory()));
+
 afterEach(() => {
   cleanup();
   window.history.replaceState(null, '', '/');
@@ -122,10 +125,10 @@ test('renders each complete cited paragraph during streaming and keeps labels in
   const { artifact } = await captureArtifact(
     async () => {
       await ask(view, '  When does the café open?  ');
-      expect(fetchDocument).toHaveBeenCalledWith('/api/documents/ask', expect.objectContaining({
+      await waitFor(() => expect(fetchDocument).toHaveBeenCalledWith('/api/documents/ask', expect.objectContaining({
         method: 'POST',
         body: JSON.stringify({ question: 'When does the café open?' }),
-      }));
+      })));
 
       const bytes = new TextEncoder().encode(`${JSON.stringify({ ...paragraph, citations: [narrowed] })}\n`);
       const split = bytes.indexOf(0xc3) + 1;
@@ -155,7 +158,7 @@ test('renders each complete cited paragraph during streaming and keeps labels in
       }
       expect(view.queryByRole('link', { name: 'Link' })).toBeNull();
       expect(view.queryByRole('img')).toBeNull();
-      expect(view.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+      expect(view.getByRole('button', { name: 'Stop' })).toBeInTheDocument();
 
       await stream.write(answered);
       expect(await view.findByText('Answer complete.')).toBeInTheDocument();
@@ -165,38 +168,50 @@ test('renders each complete cited paragraph during streaming and keeps labels in
   expectNoDiagnostics(artifact);
 });
 
-test('cancels the request, marks the existing answer incomplete, and ignores later events', async () => {
+test('keeps a stopped answer and a later turn while retrying the older question in place', async () => {
   const first = answerStream();
   const second = answerStream();
-  const fetchDocument = stubApi((_path, init) =>
-    init.body === JSON.stringify({ question: 'First question' })
-      ? first.response
-      : second.response,
-  );
+  const retry = answerStream();
+  const attempts = [first.response, second.response, Response.json({}, { status: 503 }), retry.response];
+  const fetchDocument = stubApi(() => attempts.shift() ?? Response.error());
   const view = renderApp();
   await ask(view, 'First question');
   await first.write(paragraph);
   expect(await view.findByText(paragraph.text)).toBeInTheDocument();
-  fireEvent.click(view.getByRole('button', { name: 'Cancel' }));
+  fireEvent.click(view.getByRole('button', { name: 'Stop' }));
 
   expect(fetchDocument.mock.calls.find(([path]) => path === '/api/documents/ask')?.[1].signal?.aborted).toBe(true);
-  expect(await view.findByRole('alert')).toHaveTextContent('Answer incomplete. Request canceled.');
+  expect(await view.findByText('Answer stopped.')).toBeInTheDocument();
   expect(view.getByText(paragraph.text)).toBeInTheDocument();
   expect(view.getByRole('link', { name: `[1] ${citation.filename} · Page 2` })).toHaveTextContent('[1]');
 
   await ask(view, 'Second question');
   await second.write({ ...nextParagraph, text: 'A fresh answer.' });
-  await first.write({ ...paragraph, text: 'A late paragraph.' });
+  await first.write({ ...paragraph, text: 'A late paragraph.' }).catch(() => {});
   await second.write(answered);
   await view.findByText('Answer complete.');
   expect(view.getByText('A fresh answer.')).toBeInTheDocument();
   expect(view.getByRole('link', { name: '[1] Uploaded PDF · Page 3' })).toHaveTextContent('[1]');
-  expect(view.queryByText(paragraph.text)).toBeNull();
+  expect(view.getByText(paragraph.text)).toBeInTheDocument();
   expect(view.queryByText('A late paragraph.')).toBeNull();
-  expect(view.queryByRole('alert')).toBeNull();
+
+  const older = within(view.getByRole('article', { name: 'First question' }));
+  fireEvent.click(older.getByRole('button', { name: 'Retry' }));
+  expect(await older.findByRole('alert')).toHaveTextContent('Could not start an answer.');
+  expect(older.getByText(paragraph.text)).toBeInTheDocument();
+
+  fireEvent.click(older.getByRole('button', { name: 'Retry' }));
+  expect(older.getByText(paragraph.text)).toBeInTheDocument();
+  await retry.write({ ...paragraph, text: 'Updated first answer.' });
+  await retry.write(answered);
+  expect(await older.findByText('Updated first answer.')).toBeInTheDocument();
+  expect(older.queryByText(paragraph.text)).toBeNull();
+  expect(view.getByText('A fresh answer.')).toBeInTheDocument();
+  expect(fetchDocument.mock.calls.filter(([path]) => path === '/api/documents/ask').map(([, init]) => init.body))
+    .toEqual(['First question', 'Second question', 'First question', 'First question'].map((question) => JSON.stringify({ question })));
 });
 
-test('aborts a pending request when leaving the ask route', async () => {
+test('keeps a pending request across navigation and lets the user return and stop it', async () => {
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
   const stream = answerStream();
   const fetchDocument = stubApi((path) =>
@@ -206,12 +221,145 @@ test('aborts a pending request when leaving the ask route', async () => {
   );
   const view = renderApp();
   await ask(view, 'Leave during this request');
+  await view.findByRole('progressbar', { name: 'Sending the question…' });
   fireEvent.click(view.getByRole('link', { name: 'Documents' }), { button: 0 });
   expect(await view.findByRole('heading', { name: 'Documents' })).toBeInTheDocument();
-  await waitFor(() => {
-    expect(fetchDocument.mock.calls.find(([path]) => path === '/api/documents/ask')?.[1].signal?.aborted).toBe(true);
+  expect(view.getByText('Leave during this request. Sending the question…')).toHaveAttribute('role', 'status');
+  const signal = fetchDocument.mock.calls.find(([path]) => path === '/api/documents/ask')?.[1].signal;
+  expect(signal?.aborted).toBe(false);
+  fireEvent.click(view.getByRole('button', { name: 'New chat' }));
+  expect(await view.findByRole('button', { name: 'Ask PDFs' })).toBeDisabled();
+  fireEvent.click(view.getByRole('button', { name: /Leave during this request.*Answering/ }));
+  fireEvent.click(await view.findByRole('button', { name: 'Stop' }));
+  expect(signal?.aborted).toBe(true);
+  expect(await view.findByText('Answer stopped.')).toBeInTheDocument();
+});
+
+test('restores selected history, validated citations, and an interrupted turn while the API is unavailable', async () => {
+  const stream = answerStream();
+  const fetchDocument = stubApi(() => stream.response);
+  const view = renderApp();
+  await ask(view, 'Recovered question');
+  await stream.write({ type: 'progress', stage: 'retrieving' });
+  expect(await view.findByRole('progressbar', { name: 'Retrieving PDF passages…' })).toBeInTheDocument();
+  await stream.write({ type: 'progress', stage: 'preparing' });
+  expect(await view.findByRole('progressbar', { name: 'Preparing an answer…' })).toBeInTheDocument();
+  await stream.write(paragraph);
+  expect(await view.findByText(paragraph.text)).toBeInTheDocument();
+  view.unmount();
+  expect(fetchDocument.mock.calls.find(([path]) => path === '/api/documents/ask')?.[1].signal?.aborted).toBe(true);
+
+  stubApi(() => Response.error(), () => Response.error());
+  const restored = renderApp();
+  expect(await restored.findByRole('heading', { name: 'Recovered question', level: 1 })).toBeInTheDocument();
+  expect(await restored.findByText('Answer incomplete. The request was interrupted.')).toBeInTheDocument();
+  expect(restored.getByText(paragraph.text)).toBeInTheDocument();
+  expect(restored.getByRole('link', { name: `[1] ${citation.filename} · Page 2` }))
+    .toHaveAttribute('href', `${sourcePath}?start=0&end=40`);
+  expect(restored.getByRole('button', { name: 'Recovered question' })).toHaveAttribute('aria-current', 'true');
+  expect(await restored.findByText('Could not check search readiness.')).toBeInTheDocument();
+});
+
+test('ignores a response that arrives after its turn has started a retry', async () => {
+  const delayed = Promise.withResolvers<Response>();
+  const retry = answerStream();
+  const responses = [delayed.promise, retry.response];
+  stubApi(() => responses.shift() ?? Response.error());
+  const view = renderApp();
+  await ask(view, 'Retry while waiting');
+  await view.findByRole('progressbar', { name: 'Sending the question…' });
+  fireEvent.click(view.getByRole('button', { name: 'Stop' }));
+  fireEvent.click(await view.findByRole('button', { name: 'Retry' }));
+  await retry.write({ ...paragraph, text: 'The current answer.' });
+  const cancel = vi.fn();
+  delayed.resolve(new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(`${JSON.stringify(paragraph)}\n`));
+    },
+    cancel,
+  }), { headers: { 'Content-Type': 'application/x-ndjson' } }));
+  await waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+  await retry.write(answered);
+  expect(await view.findByText('Answer complete.')).toBeInTheDocument();
+  expect(view.getByText('The current answer.')).toBeInTheDocument();
+  expect(view.queryByText(paragraph.text)).toBeNull();
+});
+
+function openDeleteChat(view: ReturnType<typeof renderApp>) {
+  const dialog = view.container.querySelector('dialog[aria-labelledby="delete-chat-heading"]');
+  if (dialog instanceof HTMLDialogElement && typeof dialog.showModal !== 'function') {
+    Object.defineProperties(dialog, {
+      showModal: { value: () => { dialog.open = true; } },
+      close: { value: () => { dialog.open = false; } },
+    });
+  }
+  fireEvent.click(view.getByRole('button', { name: 'Delete' }));
+  return view.findByRole('dialog', { name: 'Delete chat?' });
+}
+
+test('deleting an answering chat aborts it and removes its saved history', async () => {
+  const stream = answerStream();
+  const fetchDocument = stubApi(() => stream.response);
+  const view = renderApp();
+  await ask(view, 'Delete this chat');
+  await stream.write(paragraph);
+  expect(await view.findByText(paragraph.text)).toBeInTheDocument();
+  const dialog = await openDeleteChat(view);
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Delete chat' }));
+  await waitFor(() => expect(view.queryByRole('button', { name: /Delete this chat/ })).toBeNull());
+  expect(fetchDocument.mock.calls.find(([path]) => path === '/api/documents/ask')?.[1].signal?.aborted).toBe(true);
+  view.unmount();
+
+  const restored = renderApp();
+  await waitFor(() => expect(restored.getByRole('button', { name: 'New chat' })).toBeEnabled());
+  expect(restored.queryByRole('button', { name: /Delete this chat/ })).toBeNull();
+  expect(restored.queryByText(paragraph.text)).toBeNull();
+});
+
+test('offers another delete attempt without hiding an unsaved deletion', async () => {
+  stubApi(() => Response.json({}, { status: 503 }));
+  const view = renderApp();
+  await ask(view, 'Keep if deletion fails');
+  await view.findByRole('alert');
+  const dialog = await openDeleteChat(view);
+  const confirm = within(dialog).getByRole('button', { name: 'Delete chat' });
+  vi.spyOn(IDBObjectStore.prototype, 'delete').mockImplementationOnce(() => {
+    throw new Error('Storage unavailable');
   });
-  await stream.close();
+  fireEvent.click(confirm);
+  expect(await within(dialog).findByRole('alert')).toHaveTextContent('Could not delete this chat.');
+  expect(view.getByRole('heading', { name: 'Keep if deletion fails', level: 1 })).toBeInTheDocument();
+  fireEvent.click(confirm);
+  await waitFor(() => expect(view.queryByRole('button', { name: 'Keep if deletion fails' })).toBeNull());
+});
+
+test('streams General chat in an empty library and restores its mode', async () => {
+  const stream = answerStream();
+  const fetchDocument = stubApi(() => stream.response, () => Response.json({ status: 'empty' }));
+  const view = renderApp();
+  await view.findByRole('link', { name: 'Upload a PDF' });
+  fireEvent.change(view.getByRole('combobox', { name: 'Chat mode' }), { target: { value: 'general' } });
+  fireEvent.input(view.getByRole('textbox', { name: 'Question' }), { target: { value: 'General question' } });
+  const send = await view.findByRole('button', { name: 'Send' });
+  await waitFor(() => expect(send).toBeEnabled());
+  fireEvent.click(send);
+  await waitFor(() => expect(fetchDocument).toHaveBeenCalledWith('/api/chat', expect.objectContaining({
+    body: JSON.stringify({ prompt: 'General question' }),
+  })));
+  await stream.write({ type: 'delta', text: 'One' });
+  expect(await view.findByText('One')).toBeInTheDocument();
+  await stream.write({ type: 'delta', text: ' two.' });
+  expect(await view.findByText('One two.')).toBeInTheDocument();
+  fireEvent.click(view.getByRole('button', { name: 'Stop' }));
+  expect(await view.findByText('Answer stopped.')).toBeInTheDocument();
+  expect(view.getByText('One two.')).toBeInTheDocument();
+  expect(fetchDocument.mock.calls.find(([path]) => path === '/api/chat')?.[1].signal?.aborted).toBe(true);
+
+  view.unmount();
+  const restored = renderApp();
+  expect(await restored.findByText('One two.')).toBeInTheDocument();
+  expect(restored.getByRole('button', { name: 'Send' })).toBeEnabled();
+  expect(fetchDocument.mock.calls.every(([path]) => path !== '/api/documents/ask')).toBe(true);
 });
 
 test('opens the original page route directly on each load and reports an unavailable image', async () => {
@@ -338,7 +486,7 @@ test('shows an initial request failure and then a distinct insufficient-evidence
   await stream.write({ type: 'done', outcome: 'insufficient_evidence' });
   expect(await view.findByText('The indexed documents don’t provide enough evidence to answer.'))
     .toBeInTheDocument();
-  expect(view.queryByRole('alert')).toBeNull();
+  expect(within(view.getByRole('article', { name: 'Unanswerable question' })).queryByRole('alert')).toBeNull();
   expect(view.queryByRole('region', { name: 'Answer' })).toBeNull();
 });
 

@@ -1,10 +1,12 @@
+import asyncio
 import json
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import AsyncExitStack
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from starlette.types import Message
 
 from main import app
 from ollama_service import OllamaChat, get_ollama_chat
@@ -103,3 +105,57 @@ def test_chat_reports_failures_after_partial_output(
     assert error["type"] == "error"
     assert error["message"]
     assert "internal Ollama details" not in error["message"]
+
+
+@pytest.mark.parametrize("first_delta", [False, True])
+def test_chat_disconnect_closes_waiting_ollama(ollama_upstream, first_delta):
+    async def disconnect() -> None:
+        waiting = asyncio.Event()
+        closed = asyncio.Event()
+        body_received = False
+        messages: list[Message] = []
+
+        class WaitingReply(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                if first_delta:
+                    yield b'{"done":false,"message":{"content":"Hi"}}\n'
+                waiting.set()
+                await asyncio.Future()
+
+            async def aclose(self) -> None:
+                await asyncio.sleep(0)
+                closed.set()
+
+        async def receive() -> Message:
+            nonlocal body_received
+            if not body_received:
+                body_received = True
+                return {"type": "http.request", "body": b'{"prompt":"Hello"}'}
+            await waiting.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: Message) -> None:
+            messages.append(message)
+
+        ollama_upstream.append(httpx.Response(200, stream=WaitingReply()))
+        async with asyncio.timeout(2):
+            await app(
+                {
+                    "type": "http",
+                    "asgi": {"version": "3.0", "spec_version": "2.4"},
+                    "method": "POST",
+                    "scheme": "http",
+                    "path": "/api/chat",
+                    "query_string": b"",
+                    "headers": [(b"content-type", b"application/json")],
+                },
+                receive,
+                send,
+            )
+        assert closed.is_set()
+        bodies = [
+            event["body"] for event in messages if event["type"] == "http.response.body"
+        ]
+        assert bodies == ([b'{"type": "delta", "text": "Hi"}\n'] if first_delta else [])
+
+    asyncio.run(disconnect())

@@ -489,6 +489,30 @@ def test_ask_maps_ollama_open_failures_to_a_safe_http_error(
     assert stream.closed
 
 
+def test_ask_reports_preparation_and_safe_error_when_progress_is_requested(
+    retrieval, upstream
+):
+    _, responses = upstream
+    stream = _UpstreamStream([b"private upstream data"])
+    responses.append(httpx.Response(503, stream=stream))
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/documents/ask",
+            headers={"X-Answer-Progress": "1"},
+            json={"question": "Private question"},
+        )
+
+    assert response.status_code == 200
+    retrieving, preparing, error = [json.loads(line) for line in response.iter_lines()]
+    assert retrieving == {"type": "progress", "stage": "retrieving"}
+    assert preparing == {"type": "progress", "stage": "preparing"}
+    assert error["type"] == "error"
+    assert error["code"] == "generation_failed"
+    assert "private upstream data" not in response.text
+    assert stream.closed
+
+
 @pytest.mark.parametrize(
     "origin", ["https://outside.invalid", "http://user@127.0.0.1:11445"]
 )
@@ -584,7 +608,9 @@ def test_ask_deadline_expires_even_if_ollama_keeps_sending_records(
     assert stream.closed
 
 
-async def _disconnect_while_waiting(waiting: asyncio.Event) -> list[Message]:
+async def _disconnect_while_waiting(
+    waiting: asyncio.Event, *, progress: bool = False
+) -> list[Message]:
     messages: list[Message] = []
     received_body = False
 
@@ -599,6 +625,9 @@ async def _disconnect_while_waiting(waiting: asyncio.Event) -> list[Message]:
     async def send(message: Message) -> None:
         messages.append(message)
 
+    headers = [(b"content-type", b"application/json")]
+    if progress:
+        headers.append((b"x-answer-progress", b"1"))
     scope: dict[str, Any] = {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.4"},
@@ -606,7 +635,7 @@ async def _disconnect_while_waiting(waiting: asyncio.Event) -> list[Message]:
         "scheme": "http",
         "path": "/api/documents/ask",
         "query_string": b"",
-        "headers": [(b"content-type", b"application/json")],
+        "headers": headers,
     }
     async with asyncio.timeout(2):
         await app(scope, receive, send)
@@ -668,22 +697,33 @@ def test_ask_disconnect_closes_ollama_during_question_embedding(monkeypatch):
     asyncio.run(disconnect_when_ollama_is_waiting())
 
 
-def test_ask_disconnect_closes_ollama_before_first_paragraph_and_allows_retry(
-    retrieval, upstream
+@pytest.mark.parametrize(
+    ("progress", "first_paragraph"), [(False, False), (True, False), (True, True)]
+)
+def test_ask_disconnect_closes_ollama_while_waiting_and_allows_retry(
+    retrieval, upstream, progress, first_paragraph
 ):
     requests, responses = upstream
 
     async def disconnect_when_ollama_is_waiting() -> list[Message]:
         waiting = asyncio.Event()
-        stream = _WaitingStream(_ollama_record(_PARAGRAPH[:32]), waiting)
+        fragment = _PARAGRAPH if first_paragraph else _PARAGRAPH[:32]
+        stream = _WaitingStream(_ollama_record(fragment), waiting)
         responses.append(httpx.Response(200, stream=stream))
-        messages = await _disconnect_while_waiting(waiting)
+        messages = await _disconnect_while_waiting(waiting, progress=progress)
         assert stream.closed
         return messages
 
     messages = asyncio.run(disconnect_when_ollama_is_waiting())
-    assert [(message["type"], message.get("status")) for message in messages] == [
-        ("http.response.start", 200)
+    assert messages[0]["type"] == "http.response.start"
+    assert messages[0]["status"] == 200
+    assert [
+        json.loads(message["body"])["type"]
+        for message in messages[1:]
+        if message["type"] == "http.response.body"
+    ] == [
+        *(["progress", "progress"] if progress else []),
+        *(["paragraph"] if first_paragraph else []),
     ]
 
     responses.append(
@@ -692,10 +732,15 @@ def test_ask_disconnect_closes_ollama_before_first_paragraph_and_allows_retry(
         )
     )
     with TestClient(app) as client:
-        retried = client.post("/api/documents/ask", content=_QUESTION_BODY)
+        retried = client.post(
+            "/api/documents/ask",
+            headers={"X-Answer-Progress": "1"} if progress else {},
+            content=_QUESTION_BODY,
+        )
 
     assert len(requests) == 2
     assert [json.loads(line)["type"] for line in retried.iter_lines()] == [
+        *(["progress", "progress"] if progress else []),
         "paragraph",
         "done",
     ]

@@ -1,0 +1,250 @@
+import { createContext, createSignal, onSettled, useContext } from 'solid-js';
+import type { ParentProps } from 'solid-js';
+
+import { StreamInterrupted } from '../../ndjson';
+import { askDocuments } from '../documents/answer-api';
+import { DocumentApiError } from '../documents/api';
+import { askGeneral, GeneralChatUnavailable } from './chat-api';
+import type { generationMessages } from './chat-feedback';
+import { openHistory } from './history';
+import type { ChatMode, ChatTurn, Conversation, TurnOutcome } from './history';
+
+type GenerationStage = keyof typeof generationMessages;
+type Attempt = {
+  chatId: string;
+  id: string;
+  controller: AbortController;
+  received?: ChatTurn['paragraphs'];
+};
+type History = Awaited<ReturnType<typeof openHistory>>;
+
+function createWorkspace() {
+  const [chats, setChats] = createSignal<Conversation[]>([]);
+  const [selectedId, setSelectedId] = createSignal<string>();
+  const [draftMode, setDraftMode] = createSignal<ChatMode>('pdfs');
+  const [loading, setLoading] = createSignal(true);
+  const [storageError, setStorageError] = createSignal('');
+  const [active, setActive] = createSignal<Attempt>();
+  const [lastGeneration, setLastGeneration] = createSignal<{ chatId: string; turnId: string }>();
+  const [stage, setStage] = createSignal<GenerationStage>('preparing');
+  const selected = () => chats().find((chat) => chat.id === selectedId());
+  const mode = () => selected()?.mode ?? draftMode();
+  const generation = () => {
+    const target = lastGeneration();
+    if (!target) return;
+    const chat = chats().find(({ id }) => id === target.chatId);
+    const turn = chat?.turns.find(({ id }) => id === target.turnId);
+    if (chat && turn) return { chat, turn };
+  };
+  let history: History | undefined;
+
+  onSettled(() => {
+    let disposed = false;
+    void (async () => {
+      let opened: History | undefined;
+      try {
+        opened = await openHistory();
+        if (disposed) return;
+        const saved = await opened.load();
+        if (disposed) return;
+        history = opened;
+        setChats(saved.chats);
+        setSelectedId(saved.chats.some(({ id }) => id === saved.selected) ? saved.selected : undefined);
+      } catch {
+        if (!disposed) setStorageError('Could not open saved chats. Changes are available in this tab only.');
+      } finally {
+        if (opened !== history) opened?.close();
+        if (!disposed) setLoading(false);
+      }
+    })();
+    return () => {
+      disposed = true;
+      active()?.controller.abort();
+      history?.close();
+    };
+  });
+
+  async function persist(write: (storage: History) => Promise<void>) {
+    if (!history) return true;
+    try {
+      await write(history);
+      return true;
+    } catch {
+      setStorageError('Could not save changes to chat history.');
+      return false;
+    }
+  }
+
+  function updateChat(id: string, update: (chat: Conversation) => Conversation) {
+    setChats((items) => items.map((chat) => chat.id === id ? update(chat) : chat));
+  }
+
+  function changeChat(id: string, update: (chat: Conversation) => Conversation) {
+    updateChat(id, update);
+    return persist((storage) => storage.change(id, update));
+  }
+
+  function select(id: string | undefined) {
+    setSelectedId(id);
+    void persist((storage) => storage.select(id));
+  }
+
+  function newChat(mode: ChatMode = 'pdfs') {
+    setDraftMode(mode);
+    select(undefined);
+  }
+
+  async function rename(id: string, title: string) {
+    const update = (chat: Conversation) => ({ ...chat, title });
+    if (!await persist((storage) => storage.change(id, update))) return false;
+    updateChat(id, update);
+    return true;
+  }
+
+  function updateTurn(attempt: Attempt, update: (turn: ChatTurn) => ChatTurn) {
+    return (chat: Conversation) => ({
+      ...chat,
+      turns: chat.turns.map((turn) => turn.attemptId === attempt.id ? update(turn) : turn),
+    });
+  }
+
+  function stop() {
+    const attempt = active();
+    if (!attempt) return;
+    setActive(undefined);
+    attempt.controller.abort();
+    void changeChat(attempt.chatId, updateTurn(attempt, (turn) => ({
+      ...turn, paragraphs: attempt.received ?? turn.paragraphs, outcome: 'stopped',
+    })));
+  }
+
+  async function remove(id: string) {
+    if (active()?.chatId === id) stop();
+    if (!await persist((storage) => storage.remove(id))) return false;
+    setChats((items) => items.filter((chat) => chat.id !== id));
+    if (selectedId() === id) {
+      setDraftMode('pdfs');
+      setSelectedId(undefined);
+    }
+    return true;
+  }
+
+  async function generate(chat: Conversation, turn: ChatTurn, saved: Promise<boolean>) {
+    const attempt: Attempt = { chatId: chat.id, id: turn.attemptId, controller: new AbortController() };
+    const signal = attempt.controller.signal;
+    setStage('saving');
+    setActive(attempt);
+    setLastGeneration({ chatId: chat.id, turnId: turn.id });
+    const current = () => !signal.aborted && active() === attempt;
+    async function commitTurn(update: (turn: ChatTurn) => ChatTurn) {
+      const updateConversation = updateTurn(attempt, update);
+      await persist((storage) => storage.change(attempt.chatId, updateConversation));
+      if (current()) updateChat(attempt.chatId, updateConversation);
+    }
+    async function append(paragraphs: ChatTurn['paragraphs']) {
+      attempt.received = paragraphs;
+      setStage('writing');
+      await commitTurn((turn) => ({ ...turn, paragraphs }));
+    }
+
+    let outcome: TurnOutcome = 'failed';
+    try {
+      await saved;
+      if (!current()) return;
+      setStage('requesting');
+      if (chat.mode === 'pdfs') {
+        let paragraphs: ChatTurn['paragraphs'] = [];
+        for await (const event of askDocuments(turn.question, signal, (stage) => {
+          if (!signal.aborted) setStage(stage);
+        })) {
+          if (!current()) return;
+          if (event.type === 'paragraph') {
+            paragraphs = [...paragraphs, { text: event.text, citations: event.citations }];
+            await append(paragraphs);
+          } else if (event.type === 'done') {
+            outcome = event.outcome === 'answered' ? 'answered' : 'insufficient';
+          }
+        }
+      } else {
+        let text = '';
+        for await (const event of askGeneral(turn.question, signal, () => {
+          if (!signal.aborted) setStage('preparing');
+        })) {
+          if (!current()) return;
+          if (event.type === 'delta') {
+            text += event.text;
+            if (text.trim()) await append([{ text, citations: [] }]);
+          } else if (event.type === 'done' && text.trim()) {
+            outcome = 'answered';
+          }
+        }
+      }
+    } catch (error) {
+      if (current()) {
+        if (error instanceof StreamInterrupted) outcome = 'interrupted';
+        if (error instanceof DocumentApiError || error instanceof GeneralChatUnavailable) outcome = 'unavailable';
+      }
+    } finally {
+      if (current()) {
+        await commitTurn((turn) => ({ ...turn, outcome }));
+        if (current()) setActive(undefined);
+      }
+    }
+  }
+
+  function submit(question: string) {
+    if (active() || loading()) return;
+    const id = crypto.randomUUID();
+    const turn: ChatTurn = { id, attemptId: id, question, outcome: 'pending', paragraphs: [] };
+    const existing = selected();
+    const updatedAt = Date.now();
+    if (existing) {
+      const saved = changeChat(existing.id, (chat) => ({ ...chat, updatedAt, turns: [...chat.turns, turn] }));
+      void generate(existing, turn, saved);
+    } else {
+      const title = Array.from(question.replace(/\s+/g, ' '));
+      const chat: Conversation = {
+        id: crypto.randomUUID(),
+        title: title.length > 60 ? title.slice(0, 59).join('') + '…' : title.join(''),
+        mode: mode(),
+        updatedAt,
+        turns: [turn],
+      };
+      setChats((items) => [...items, chat]);
+      setSelectedId(chat.id);
+      void generate(chat, turn, persist((storage) => storage.create(chat)));
+    }
+  }
+
+  function retry(turn: ChatTurn) {
+    const chat = selected();
+    if (active() || !chat) return;
+    const attemptId = crypto.randomUUID();
+    const updatedAt = Date.now();
+    const saved = changeChat(chat.id, (chat) => ({
+      ...chat,
+      updatedAt,
+      turns: chat.turns.map((item) => item.attemptId === turn.attemptId
+        ? { ...item, attemptId, outcome: 'pending' } : item),
+    }));
+    void generate(chat, { ...turn, attemptId }, saved);
+  }
+
+  return {
+    chats, selected, selectedId, loading, storageError, active, stage, generation,
+    mode, setDraftMode, newChat, select, rename, remove, submit, stop, retry,
+  };
+}
+
+const ChatContext = createContext<ReturnType<typeof createWorkspace>>();
+
+export function ChatProvider(props: ParentProps) {
+  const workspace = createWorkspace();
+  return <ChatContext value={workspace}>{props.children}</ChatContext>;
+}
+
+export function useChat() {
+  const workspace = useContext(ChatContext);
+  if (!workspace) throw new Error('ChatProvider is required.');
+  return workspace;
+}
