@@ -6,6 +6,7 @@ import { askDocuments } from '../documents/answer-api';
 import { DocumentApiError } from '../documents/api';
 import { askGeneral, GeneralChatUnavailable } from './chat-api';
 import type { generationMessages } from './chat-feedback';
+import { recentHistory } from './conversation-input';
 import { openHistory } from './history';
 import type { ChatMode, ChatTurn, Conversation, TurnOutcome } from './history';
 
@@ -129,7 +130,14 @@ function createWorkspace() {
     return true;
   }
 
-  async function generate(chat: Conversation, turn: ChatTurn, saved: Promise<boolean>) {
+  async function generate({
+    chat, turn, preceding, saved,
+  }: {
+    chat: Conversation;
+    turn: ChatTurn;
+    preceding: readonly ChatTurn[];
+    saved: Promise<boolean>;
+  }) {
     const attempt: Attempt = { chatId: chat.id, id: turn.attemptId, controller: new AbortController() };
     const signal = attempt.controller.signal;
     setStage('saving');
@@ -152,10 +160,14 @@ function createWorkspace() {
       await saved;
       if (!current()) return;
       setStage('requesting');
+      const context = recentHistory(preceding);
       if (chat.mode === 'pdfs') {
         let paragraphs: ChatTurn['paragraphs'] = [];
-        for await (const event of askDocuments(turn.question, signal, (stage) => {
-          if (!signal.aborted) setStage(stage);
+        for await (const event of askDocuments({
+          question: turn.question, history: context, signal,
+          onProgress: (stage) => {
+            if (!signal.aborted) setStage(stage);
+          },
         })) {
           if (!current()) return;
           if (event.type === 'paragraph') {
@@ -167,8 +179,11 @@ function createWorkspace() {
         }
       } else {
         let text = '';
-        for await (const event of askGeneral(turn.question, signal, () => {
-          if (!signal.aborted) setStage('preparing');
+        for await (const event of askGeneral({
+          prompt: turn.question, history: context, signal,
+          onReady: () => {
+            if (!signal.aborted) setStage('preparing');
+          },
         })) {
           if (!current()) return;
           if (event.type === 'delta') {
@@ -200,7 +215,7 @@ function createWorkspace() {
     const updatedAt = Date.now();
     if (existing) {
       const saved = changeChat(existing.id, (chat) => ({ ...chat, updatedAt, turns: [...chat.turns, turn] }));
-      void generate(existing, turn, saved);
+      void generate({ chat: existing, turn, preceding: existing.turns, saved });
     } else {
       const title = Array.from(question.replace(/\s+/g, ' '));
       const chat: Conversation = {
@@ -212,13 +227,16 @@ function createWorkspace() {
       };
       setChats((items) => [...items, chat]);
       setSelectedId(chat.id);
-      void generate(chat, turn, persist((storage) => storage.create(chat)));
+      const saved = persist((storage) => storage.create(chat));
+      void generate({ chat, turn, preceding: [], saved });
     }
   }
 
   function retry(turn: ChatTurn) {
     const chat = selected();
     if (active() || !chat) return;
+    const index = chat.turns.findIndex((item) => item.attemptId === turn.attemptId);
+    if (index < 0) return;
     const attemptId = crypto.randomUUID();
     const updatedAt = Date.now();
     const saved = changeChat(chat.id, (chat) => ({
@@ -227,7 +245,7 @@ function createWorkspace() {
       turns: chat.turns.map((item) => item.attemptId === turn.attemptId
         ? { ...item, attemptId, outcome: 'pending' } : item),
     }));
-    void generate(chat, { ...turn, attemptId }, saved);
+    void generate({ chat, turn: { ...turn, attemptId }, preceding: chat.turns.slice(0, index), saved });
   }
 
   return {

@@ -86,6 +86,13 @@ class DocumentLifecycle:
             {"document_id": str(document_id)},
         )
 
+    def chat_failed(
+        self,
+        mode: Literal["pdfs", "general"],
+        stage: Literal["resolution", "retrieval", "generation"],
+    ) -> None:
+        self._write("chat_failed", datetime.now(UTC), {"mode": mode, "stage": stage})
+
     def original_cleanup_failed(self, document_id: UUID, attempt: int) -> None:
         self._write(
             "original_cleanup_failed",

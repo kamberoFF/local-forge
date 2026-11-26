@@ -80,6 +80,53 @@ async function ask(view: ReturnType<typeof renderApp>, question: string) {
   fireEvent.click(submit);
 }
 
+test('sends completed preceding turns for follow-ups and retries only', async () => {
+  const first = answerStream();
+  const interrupted = answerStream();
+  const later = answerStream();
+  const retry = answerStream();
+  const attempts = [first.response, interrupted.response, later.response, retry.response];
+  const fetchDocument = stubApi(() => attempts.shift() ?? Response.error());
+  const view = renderApp();
+
+  await ask(view, 'What are the two deadlines?');
+  await first.write({ ...paragraph, text: 'Filing is May 1. Renewal is June 30.' });
+  await first.write(answered);
+  await view.findByText('Answer complete.');
+
+  await ask(view, 'What about the second?');
+  await interrupted.write({ type: 'progress', stage: 'resolving' });
+  await view.findByRole('progressbar', { name: 'Resolving the follow-up…' });
+  await interrupted.write({ type: 'progress', stage: 'retrieving' });
+  await view.findByRole('progressbar', { name: 'Retrieving PDF passages…' });
+  fireEvent.click(view.getByRole('button', { name: 'Stop' }));
+  await view.findByText('Answer stopped.');
+
+  await ask(view, 'What about next year?');
+  await later.write({ ...paragraph, text: 'A later answer.' });
+  await later.write(answered);
+  await waitFor(() => expect(view.getAllByText('Answer complete.')).toHaveLength(2));
+
+  const middle = within(view.getByRole('article', { name: 'What about the second?' }));
+  fireEvent.click(middle.getByRole('button', { name: 'Retry' }));
+  await retry.write({ ...paragraph, text: 'Renewal is June 30.' });
+  await retry.write(answered);
+  await middle.findByText('Answer complete.');
+
+  const bodies = fetchDocument.mock.calls.filter(([path]) => path === '/api/documents/ask')
+    .map(([, init]) => JSON.parse(String(init.body)));
+  const history = [
+    { role: 'user', content: 'What are the two deadlines?' },
+    { role: 'assistant', content: 'Filing is May 1. Renewal is June 30.' },
+  ];
+  expect(bodies).toEqual([
+    { question: 'What are the two deadlines?' },
+    { question: 'What about the second?', history },
+    { question: 'What about next year?', history },
+    { question: 'What about the second?', history },
+  ]);
+});
+
 beforeEach(() => vi.stubGlobal('indexedDB', new IDBFactory()));
 
 afterEach(() => {
@@ -334,8 +381,10 @@ test('offers another delete attempt without hiding an unsaved deletion', async (
 });
 
 test('streams General chat in an empty library and restores its mode', async () => {
-  const stream = answerStream();
-  const fetchDocument = stubApi(() => stream.response, () => Response.json({ status: 'empty' }));
+  const first = answerStream();
+  const followUp = answerStream();
+  const attempts = [first.response, followUp.response];
+  const fetchDocument = stubApi(() => attempts.shift() ?? Response.error(), () => Response.json({ status: 'empty' }));
   const view = renderApp();
   await view.findByRole('link', { name: 'Upload a PDF' });
   fireEvent.change(view.getByRole('combobox', { name: 'Chat mode' }), { target: { value: 'general' } });
@@ -346,14 +395,30 @@ test('streams General chat in an empty library and restores its mode', async () 
   await waitFor(() => expect(fetchDocument).toHaveBeenCalledWith('/api/chat', expect.objectContaining({
     body: JSON.stringify({ prompt: 'General question' }),
   })));
-  await stream.write({ type: 'delta', text: 'One' });
+  await first.write({ type: 'delta', text: 'You chose Sofia.' });
+  await first.write({ type: 'done' });
+  await view.findByText('Answer complete.');
+
+  fireEvent.input(view.getByRole('textbox', { name: 'Question' }), { target: { value: 'Where did I pick?' } });
+  await waitFor(() => expect(view.getByRole('button', { name: 'Send' })).toBeEnabled());
+  fireEvent.click(view.getByRole('button', { name: 'Send' }));
+  await waitFor(() => expect(fetchDocument).toHaveBeenCalledWith('/api/chat', expect.objectContaining({
+    body: JSON.stringify({
+      prompt: 'Where did I pick?',
+      history: [
+        { role: 'user', content: 'General question' },
+        { role: 'assistant', content: 'You chose Sofia.' },
+      ],
+    }),
+  })));
+  await followUp.write({ type: 'delta', text: 'One' });
   expect(await view.findByText('One')).toBeInTheDocument();
-  await stream.write({ type: 'delta', text: ' two.' });
+  await followUp.write({ type: 'delta', text: ' two.' });
   expect(await view.findByText('One two.')).toBeInTheDocument();
   fireEvent.click(view.getByRole('button', { name: 'Stop' }));
   expect(await view.findByText('Answer stopped.')).toBeInTheDocument();
   expect(view.getByText('One two.')).toBeInTheDocument();
-  expect(fetchDocument.mock.calls.find(([path]) => path === '/api/chat')?.[1].signal?.aborted).toBe(true);
+  expect(fetchDocument.mock.calls.filter(([path]) => path === '/api/chat')[1]?.[1].signal?.aborted).toBe(true);
 
   view.unmount();
   const restored = renderApp();

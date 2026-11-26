@@ -1,6 +1,8 @@
 import { DocumentApiError, documentsPath, isDocumentId, parseDocumentPage } from './api';
 import type { DocumentPageReference } from './api';
 import { readNdjson } from '../../ndjson';
+import { conversationBody } from '../chat/conversation-input';
+import type { HistoryTurn } from '../chat/conversation-input';
 
 type Citation = DocumentPageReference & {
   chunkId: string;
@@ -19,7 +21,8 @@ type AnswerEvent =
   | { type: 'done'; outcome: 'answered' | 'insufficient_evidence' }
   | { type: 'error' };
 
-type ProgressStage = 'retrieving' | 'preparing';
+const progressStages = ['resolving', 'retrieving', 'preparing'] as const;
+type ProgressStage = (typeof progressStages)[number];
 
 function parseCitation(value: unknown): Citation {
   if (
@@ -65,11 +68,14 @@ function parseCitation(value: unknown): Citation {
 function parseEvent(value: unknown): AnswerEvent | { type: 'progress'; stage: ProgressStage } {
   if (typeof value === 'object' && value !== null && 'type' in value) {
     switch (value.type) {
-      case 'progress':
-        if ('stage' in value && (value.stage === 'retrieving' || value.stage === 'preparing')) {
-          return { type: 'progress', stage: value.stage };
+      case 'progress': {
+        const stage = 'stage' in value ? value.stage : undefined;
+        const knownStage = progressStages.find((item) => item === stage);
+        if (knownStage) {
+          return { type: 'progress', stage: knownStage };
         }
         break;
+      }
       case 'paragraph':
         if (
           'text' in value &&
@@ -109,18 +115,22 @@ function parseEvent(value: unknown): AnswerEvent | { type: 'progress'; stage: Pr
   throw new Error('The server returned an invalid answer event.');
 }
 
-export async function* askDocuments(
-  question: string,
-  signal: AbortSignal,
-  onProgress?: (stage: ProgressStage) => void,
-): AsyncGenerator<AnswerEvent> {
+export async function* askDocuments({
+  question, history, signal, onProgress,
+}: {
+  question: string;
+  history: readonly HistoryTurn[];
+  signal: AbortSignal;
+  onProgress?: (stage: ProgressStage) => void;
+}): AsyncGenerator<AnswerEvent> {
+  const { body, contextual } = conversationBody({ question }, history);
   const response = await fetch(`${documentsPath}/ask`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       ...(onProgress ? { 'X-Answer-Progress': '1' } : {}),
     },
-    body: JSON.stringify({ question }),
+    body,
     signal,
   }).catch(() => {
     throw new DocumentApiError('Could not start an answer. Try again.', 0);
@@ -128,15 +138,14 @@ export async function* askDocuments(
   if (!response.ok) {
     throw new DocumentApiError('Could not start an answer. Try again.', response.status);
   }
-  let progress: ProgressStage | undefined;
+  let nextStage = contextual ? 0 : 1;
   let hasParagraph = false;
   for await (const record of readNdjson(response, signal)) {
     const event = parseEvent(record);
     if (event.type === 'progress') {
-      const expected = progress === undefined ? 'retrieving' : progress === 'retrieving' ? 'preparing' : undefined;
-      if (!onProgress || hasParagraph || event.stage !== expected) throw new Error('Unexpected answer progress.');
-      progress = event.stage;
-      onProgress(progress);
+      if (!onProgress || hasParagraph || event.stage !== progressStages[nextStage]) throw new Error('Unexpected answer progress.');
+      nextStage += 1;
+      onProgress(event.stage);
       continue;
     }
     if (event.type === 'done' && (event.outcome === 'answered') !== hasParagraph) {

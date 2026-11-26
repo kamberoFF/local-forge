@@ -1,4 +1,6 @@
 import { readNdjson } from '../../ndjson';
+import { conversationBody } from './conversation-input';
+import type { HistoryTurn } from './conversation-input';
 
 type ChatEvent =
   | { type: 'delta'; text: string }
@@ -6,15 +8,18 @@ type ChatEvent =
 
 export class GeneralChatUnavailable extends Error {}
 
-export async function* askGeneral(
-  prompt: string,
-  signal: AbortSignal,
-  onReady: () => void,
-): AsyncGenerator<ChatEvent> {
+export async function* askGeneral({
+  prompt, history, signal, onReady,
+}: {
+  prompt: string;
+  history: readonly HistoryTurn[];
+  signal: AbortSignal;
+  onReady: () => void;
+}): AsyncGenerator<ChatEvent> {
   const response = await fetch('/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ prompt }),
+    body: conversationBody({ prompt }, history).body,
     signal,
   }).catch(() => {
     throw new GeneralChatUnavailable();
