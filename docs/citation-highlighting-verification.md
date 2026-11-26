@@ -77,8 +77,9 @@ The first-paragraph difference from the prior run is inconclusive. The runs were
 
 ## Test and build checks
 
-- The backend suite passed 243 tests with integration gates and both live EmbeddingGemma smoke tests enabled. Nine cases behind the separate indexing end-to-end gate were skipped. Ruff lint, Ruff format, and Alembic checks passed.
-- The frontend passed 38 Vitest tests, Oxlint, TypeScript checks, and the production Vite build.
+- The final backend run passed 273 tests on isolated PostgreSQL, MinIO, RabbitMQ, and Ollama. Both live embedding smoke tests and all functional indexing cases ran, including broker outage, retry, interrupted publication, and deletion races. The six separate indexing timing trials were deselected. Ruff lint, Ruff format, and Alembic checks passed.
+- The frontend passed 42 Vitest tests, Oxlint, TypeScript checks, and the production Vite build. Chrome repeated the source walkthrough after review. The range evaluation still matched all five expected passages exactly and abstained on the Neptune question.
+- Review regressions cover citation numbers in accessible names, matching URL range constraints, and full-chunk fallback when a supporting sentence starts before the chunk. Dotted abbreviations retain their original offsets and keep continuations together when the sentence boundary is clear.
 
 ## Rerun the checks
 
