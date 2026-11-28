@@ -595,8 +595,8 @@ def test_preview_uses_saved_confirmation_and_extraction(preview_services, origin
         assert client.get(f"{pages}/4/preview").status_code == 404
         assert client.get(f"{pages}/4/text").status_code == 404
         missing = client.get(f"{pages}/1/preview")
-        assert missing.status_code == 503
-        assert missing.json() == {"detail": "Document services are unavailable."}
+        assert missing.status_code == 404
+        assert missing.json() == {"detail": "Original PDF not found."}
         assert client.get(f"{pages}/1/text").status_code == 200
 
         assert client.delete(f"/api/documents/{document_id}").status_code == 202
