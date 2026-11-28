@@ -33,9 +33,14 @@ const pageTextPath = `/api${sourcePath}/text`;
 const sourceText = '😀 head\n<b>evidence</b>\n  after  \n';
 
 function stubPageText() {
-  return stubApi((path) => path === pageTextPath
-    ? Response.json({ page_number: 2, text: sourceText })
-    : Response.json({}, { status: 404 }));
+  vi.stubGlobal('URL', Object.assign(class extends URL {}, {
+    createObjectURL: () => 'blob:plain-preview',
+    revokeObjectURL: vi.fn(),
+  }));
+  return stubApi((path) => {
+    if (path === pageTextPath) return Response.json({ page_number: 2, text: sourceText });
+    return new Response('plain raster', { headers: { 'Content-Type': 'image/png' } });
+  });
 }
 
 function answerStream() {
@@ -187,7 +192,6 @@ test('renders each complete cited paragraph during streaming and keeps labels in
       const link = view.getByRole('link', { name: `[1] ${citation.filename} · Page 2` });
       expect(link).toHaveTextContent('[1]');
       expect(link).toHaveAttribute('href', `/documents/${documentId}/pages/2?start=6&end=21`);
-      expect(link).toHaveAttribute('target', '_blank');
       await stream.write({ ...nextParagraph, citations: [
         { ...nextParagraph.citations[0], highlight_start_offset: -1, highlight_end_offset: 20 },
         { ...nextParagraph.citations[1], ...narrowed },
@@ -196,7 +200,6 @@ test('renders each complete cited paragraph during streaming and keeps labels in
       const newSource = view.getByRole('link', { name: '[2] Uploaded PDF · Page 3' });
       expect(newSource).toHaveTextContent('[2]');
       expect(newSource).toHaveAttribute('href', `/documents/${documentId}/pages/3?start=0&end=40`);
-      expect(newSource).toHaveAttribute('target', '_blank');
       const repeatedLinks = view.getAllByRole('link', { name: `[1] ${citation.filename} · Page 2` });
       expect(repeatedLinks).toHaveLength(2);
       for (const repeatedLink of repeatedLinks) {
@@ -213,6 +216,39 @@ test('renders each complete cited paragraph during streaming and keeps labels in
     { scenario: 'streamed-document-answer' },
   );
   expectNoDiagnostics(artifact);
+});
+
+test('opens a streamed citation beside its answer and returns focus after closing', async () => {
+  const stream = answerStream();
+  const preview = Promise.withResolvers<Response>();
+  const fetchDocument = stubApi((path) => {
+    if (path === '/api/documents/ask') return stream.response;
+    if (path === pageTextPath) return Response.json({ page_number: 2, text: sourceText });
+    return preview.promise;
+  });
+  const view = renderApp();
+  await ask(view, 'Where is the evidence?');
+  await stream.write(paragraph);
+  const citationName = `[1] ${citation.filename} · Page 2`;
+  const link = await view.findByRole('link', { name: citationName });
+  link.focus();
+  fireEvent.click(link);
+  const viewer = within(await view.findByRole('region', { name: `${citation.filename} · Page 2` }));
+  const heading = viewer.getByRole('heading', { name: `${citation.filename} · Page 2` });
+  expect(heading).toHaveFocus();
+  expect(viewer.getByRole('status')).toHaveTextContent('Loading page preview…');
+  preview.resolve(Response.json({}, { status: 404 }));
+  expect(await viewer.findByRole('alert')).toHaveTextContent('Source unavailable.');
+  expect(viewer.getByRole('link', { name: 'Open in new tab' }).getAttribute('href'))
+    .toMatch(new RegExp(`^${sourcePath}\\?start=0&end=40#chat=[^&]+&citation=${link.id}$`));
+  expect(fetchDocument.mock.calls.some(([path]) => path === `/api${sourcePath}/preview?start=0&end=40`)).toBe(true);
+
+  await stream.write(nextParagraph);
+  fireEvent.keyDown(heading, { key: 'Escape' });
+  await waitFor(() => expect(view.getAllByRole('link', { name: citationName })[0]).toHaveFocus());
+  expect(view.getByText(nextParagraph.text)).toBeInTheDocument();
+  await stream.write(answered);
+  expect(await view.findByText('Answer complete.')).toBeInTheDocument();
 });
 
 test('keeps a stopped answer and a later turn while retrying the older question in place', async () => {
@@ -431,20 +467,20 @@ test('opens the original page route directly on each load and reports an unavail
   stubPageText();
   const view = renderApp(sourcePath);
   expect(await view.findByRole('heading', { name: 'Page 2' })).toBeInTheDocument();
-  const image = view.getByRole('img', { name: 'Original PDF page 2' });
-  expect(image).toHaveAttribute('src', `/api/documents/${documentId}/pages/2/preview`);
+  const image = await view.findByRole('img', { name: 'Original PDF page 2' });
+  expect(image).toHaveAttribute('src', 'blob:plain-preview');
   fireEvent.load(image);
   expect(view.queryByRole('alert')).toBeNull();
 
   view.unmount();
   const reloaded = renderApp(sourcePath);
   expect(await reloaded.findByRole('heading', { name: 'Page 2' })).toBeInTheDocument();
-  fireEvent.error(reloaded.getByRole('img', { name: 'Original PDF page 2' }));
+  fireEvent.error(await reloaded.findByRole('img', { name: 'Original PDF page 2' }));
   expect(await reloaded.findByRole('alert')).toHaveTextContent('Page preview unavailable.');
   expect(reloaded.getByRole('heading', { name: 'Page 2' })).toBeInTheDocument();
 });
 
-test('scrolls the exact saved passage into view on opening and reloading its link', async () => {
+test('shows the PDF before its exact saved passage on opening and reloading its link', async () => {
   const previewPath = `/api${sourcePath}/preview?start=7&end=22`;
   const fetchDocument = stubApi((path) => {
     if (path === pageTextPath) return Response.json({ page_number: 2, text: sourceText });
@@ -456,37 +492,33 @@ test('scrolls the exact saved passage into view on opening and reloading its lin
   const createObjectURL = vi.fn(() => 'blob:plain-preview');
   const revokeObjectURL = vi.fn();
   vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL, revokeObjectURL }));
-  const scrollIntoView = vi.fn().mockResolvedValue(undefined);
-  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { value: scrollIntoView, configurable: true });
-  try {
-    const path = `${sourcePath}?start=0000000000000007&end=0000000000000022`;
-    const { artifact } = await captureArtifact(async () => {
-      for (let i = 0; i < 2; i++) {
-        const view = renderApp(path);
-        const mark = await view.findByText('<b>evidence</b>', { selector: 'mark', exact: true });
-        expect(mark.parentElement?.textContent).toBe(sourceText);
-        expect(view.container.querySelector('b')).toBeNull();
-        expect(await view.findByRole('img', { name: 'Original PDF page 2' }))
-          .toHaveAttribute('src', 'blob:plain-preview');
-        expect(view.getByText('PDF highlight unavailable.')).toBeInTheDocument();
-        await waitFor(() => expect(scrollIntoView.mock.contexts).toContain(mark));
-        view.unmount();
-      }
-    }, { scenario: 'highlighted-page-text' });
-    expect(fetchDocument.mock.calls.filter(([path]) => path === pageTextPath)).toHaveLength(2);
-    expect(fetchDocument.mock.calls.filter(([path]) => path === previewPath)).toHaveLength(2);
-    expect(revokeObjectURL).toHaveBeenCalledTimes(2);
-    expect(scrollIntoView).toHaveBeenCalledTimes(2);
-    expectNoDiagnostics(artifact, { allow: ['FALLBACK_FLASH'] });
-  } finally {
-    Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
-  }
+  const path = `${sourcePath}?start=0000000000000007&end=0000000000000022`;
+  const { artifact } = await captureArtifact(async () => {
+    for (let i = 0; i < 2; i++) {
+      const view = renderApp(path);
+      const image = await view.findByRole('img', { name: 'Original PDF page 2' });
+      expect(image).toHaveAttribute('src', 'blob:plain-preview');
+      fireEvent.load(image);
+      const mark = await view.findByText('<b>evidence</b>', { selector: 'mark', exact: true });
+      expect(mark.parentElement?.textContent).toBe(sourceText);
+      expect(view.container.querySelector('b')).toBeNull();
+      expect(image.compareDocumentPosition(mark)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      expect(image).toHaveAccessibleDescription('<b>evidence</b>');
+      expect(await view.findByText('Highlight unavailable.')).toHaveAttribute('role', 'status');
+      view.unmount();
+    }
+  }, { scenario: 'highlighted-page-text' });
+  expect(fetchDocument.mock.calls.filter(([path]) => path === pageTextPath)).toHaveLength(2);
+  expect(fetchDocument.mock.calls.filter(([path]) => path === previewPath)).toHaveLength(2);
+  expect(revokeObjectURL).toHaveBeenCalledTimes(2);
+  expectNoDiagnostics(artifact, { allow: ['FALLBACK_FLASH'] });
 });
 
 test.each(['', '?start=7', '?start=7&end=99', '?start=7&end=7', '?start=-1&end=22',
   '?start=7.0&end=22', '?start=7&start=4&end=22'])('leaves page text readable with an absent or invalid range (%s)', async (query) => {
   stubPageText();
   const view = renderApp(`${sourcePath}${query}`);
+  fireEvent.load(await view.findByRole('img', { name: 'Original PDF page 2' }));
   const content = await view.findByText(/^😀 head/, { selector: 'pre' });
   expect(content.textContent).toBe(sourceText);
   expect(view.container.querySelector('mark')).toBeNull();
@@ -499,35 +531,54 @@ test.each([
   '?start=7&end=9007199254740992',
 ])('opens a plain preview for an invalid offset (%s)', async (query) => {
   const fetchDocument = stubPageText();
-  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { value: vi.fn(), configurable: true });
-  try {
-    const view = renderApp(`${sourcePath}${query}`);
-    expect(await view.findByRole('img', { name: 'Original PDF page 2' }))
-      .toHaveAttribute('src', `/api${sourcePath}/preview`);
-    expect(await view.findByText(/^😀 head/, { selector: 'pre' })).toHaveTextContent('<b>evidence</b>');
-    expect(view.container.querySelector('mark')).toBeNull();
-    expect(fetchDocument).toHaveBeenCalledTimes(1);
-  } finally {
-    Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
-  }
+  const view = renderApp(`${sourcePath}${query}`);
+  const image = await view.findByRole('img', { name: 'Original PDF page 2' });
+  expect(image).toHaveAttribute('src', 'blob:plain-preview');
+  fireEvent.load(image);
+  expect(await view.findByText(/^😀 head/, { selector: 'pre' })).toHaveTextContent('<b>evidence</b>');
+  expect(view.container.querySelector('mark')).toBeNull();
+  expect(fetchDocument.mock.calls.map(([path]) => path)).toEqual([`/api${sourcePath}/preview`, pageTextPath]);
 });
 
 test.each([true, false])('reports a failed ranged preview when text availability is %s', async (textAvailable) => {
   stubApi((path) => path === pageTextPath && textAvailable
     ? Response.json({ page_number: 2, text: sourceText })
     : Response.json({}, { status: 503 }));
-  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { value: vi.fn(), configurable: true });
-  try {
-    const view = renderApp(`${sourcePath}?start=7&end=22`);
-    expect(await view.findByText('Page preview unavailable.')).toHaveAttribute('role', 'alert');
-    if (textAvailable) {
-      expect(view.getByText('<b>evidence</b>', { selector: 'mark', exact: true })).toBeInTheDocument();
-    } else {
-      expect(view.getByText('Page text unavailable.')).toHaveAttribute('role', 'alert');
-    }
-  } finally {
-    Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+  const view = renderApp(`${sourcePath}?start=7&end=22`);
+  expect(await view.findByRole('button', { name: 'Retry preview' })).toBeInTheDocument();
+  if (textAvailable) {
+    expect(await view.findByText('<b>evidence</b>', { selector: 'mark', exact: true })).toBeInTheDocument();
+  } else {
+    expect(await view.findByText('Page text unavailable.')).toHaveAttribute('role', 'status');
   }
+});
+
+test('retries the same highlighted preview and keeps the route back to the answer', async () => {
+  const previewPath = `/api${sourcePath}/preview?start=7&end=22`;
+  let attempts = 0;
+  stubApi((path) => {
+    if (path === pageTextPath) return Response.json({ page_number: 2, text: sourceText });
+    if (path === previewPath && ++attempts === 2) {
+      return new Response('marked page', {
+        headers: { 'Content-Type': 'image/png', 'X-PDF-Highlight': 'applied' },
+      });
+    }
+    return Response.json({}, { status: 503 });
+  });
+  vi.stubGlobal('URL', Object.assign(class extends URL {}, {
+    createObjectURL: () => 'blob:marked-preview',
+    revokeObjectURL: vi.fn(),
+  }));
+  const view = renderApp(`${sourcePath}?start=7&end=22`);
+  const retry = await view.findByRole('button', { name: 'Retry preview' });
+  expect(view.getByRole('alert')).toHaveTextContent('Page preview unavailable.');
+  retry.focus();
+  fireEvent.click(retry);
+  const image = await view.findByRole('img', { name: 'Original PDF page 2' });
+  expect(image).toHaveAttribute('src', 'blob:marked-preview');
+  await waitFor(() => expect(image).toHaveAccessibleDescription('<b>evidence</b>'));
+  expect(view.getByRole('heading', { name: 'Page 2' })).toHaveFocus();
+  expect(view.getByRole('link', { name: 'Back to conversation' })).toHaveAttribute('href', '/ask#conversation-transcript');
 });
 
 test('reports a deleted source as unavailable', async () => {

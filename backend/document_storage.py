@@ -15,6 +15,10 @@ class DocumentStorageError(Exception):
     pass
 
 
+class OriginalPdfNotFound(DocumentStorageError):
+    pass
+
+
 class DocumentStorage:
     def __init__(self, settings: IngestionSettings) -> None:
         self._bucket = settings.minio_bucket
@@ -80,6 +84,8 @@ class DocumentStorage:
                 response.close()
                 response.release_conn()
         except (MinioException, HTTPError, OSError) as exc:
+            if isinstance(exc, S3Error) and exc.code in {"NoSuchKey", "NoSuchBucket"}:
+                raise OriginalPdfNotFound("Original PDF not found.") from exc
             raise DocumentStorageError("Could not read the original PDF.") from exc
         if len(data) != byte_size:
             raise DocumentStorageError("Stored PDF size differs from the upload.")

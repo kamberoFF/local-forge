@@ -15,6 +15,7 @@ from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from minio import Minio
+from minio.error import S3Error
 from sqlalchemy import create_engine, update
 
 import pdf_preview
@@ -30,7 +31,7 @@ from document_models import (
 from document_retrieval import DocumentRetrieval
 from document_schema import StoredDocument
 from document_settings import IngestionSettings
-from document_storage import DocumentStorageError
+from document_storage import DocumentStorage, DocumentStorageError
 from ingestion import get_document_storage, get_document_store
 from main import app, document_settings
 from pdf_extraction import extract_pdf
@@ -260,7 +261,7 @@ def test_ranged_preview_uses_generic_unavailable_when_the_renderer_fails(
     assert "x-pdf-highlight" not in response.headers
 
 
-def test_ranged_preview_uses_generic_unavailable_for_a_missing_original(
+def test_ranged_preview_uses_generic_unavailable_for_a_storage_failure(
     monkeypatch,
 ):
     with pymupdf.open() as pdf:
@@ -281,6 +282,29 @@ def test_ranged_preview_uses_generic_unavailable_for_a_missing_original(
     assert response.status_code == 503
     assert response.json() == {"detail": "Document services are unavailable."}
     assert "x-pdf-highlight" not in response.headers
+
+
+@pytest.mark.parametrize("code", ["NoSuchKey", "NoSuchBucket"])
+def test_preview_reports_missing_original_as_not_found(monkeypatch, preview_url, code):
+    def get_object(*_args):
+        raise S3Error(
+            code=code,
+            message="private object detail",
+            resource=None,
+            request_id=None,
+            host_id=None,
+            response=None,
+        )
+
+    monkeypatch.setattr(Minio, "get_object", get_object)
+    settings = IngestionSettings(postgres_password="test", minio_password="test")
+    monkeypatch.setattr(
+        "ingestion.get_document_storage", lambda: DocumentStorage(settings)
+    )
+    with TestClient(app) as client:
+        response = client.get(f"{preview_url}/1/preview")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Original PDF not found."}
 
 
 @pytest.mark.parametrize("page", ["0", "-1", "one", "1.5", "1.0", "+1", "%201"])

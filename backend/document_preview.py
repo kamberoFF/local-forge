@@ -4,7 +4,7 @@ from hashlib import sha256
 from uuid import UUID
 
 from document_models import ExtractedPage, ProcessingStatus
-from document_storage import DocumentStorage, DocumentStorageError
+from document_storage import DocumentStorage, DocumentStorageError, OriginalPdfNotFound
 from document_store import DocumentStore
 from pdf_preview import PdfPageHighlight, PdfPreview, run_pdf_preview
 
@@ -71,7 +71,10 @@ def render_document_page(
                 end=text_range.end,
                 text_digest=sha256(text.encode("utf-8")).hexdigest(),
             )
-    original = get_storage().load(document_id, document.byte_size)
+    try:
+        original = get_storage().load(document_id, document.byte_size)
+    except OriginalPdfNotFound as exc:
+        raise PreviewNotFound("Original PDF not found.") from exc
     return run_pdf_preview(
         original,
         page_number=page_number,

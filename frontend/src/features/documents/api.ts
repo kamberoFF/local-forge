@@ -80,6 +80,12 @@ export type DocumentPageReference = {
 
 export type PageRange = { start: number; end: number };
 
+export function parsePageRange(start: number, end: number): PageRange | undefined {
+  if (Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && start < end) {
+    return { start, end };
+  }
+}
+
 export function parseDocumentPage(
   documentId: unknown,
   pageNumber: unknown,
@@ -99,22 +105,22 @@ export function getExtractionUrl(id: string): string {
   return `${documentsPath}/${encodeURIComponent(id)}/extraction`;
 }
 
-export function getPagePreviewUrl(page: DocumentPageReference): string {
+function getPagePreviewUrl(page: DocumentPageReference): string {
   return `${documentsPath}/${encodeURIComponent(page.documentId)}/pages/${page.pageNumber}/preview`;
 }
 
-export async function getRangedPagePreview(
+export async function getPagePreview(
   page: DocumentPageReference,
-  range: PageRange,
+  range: PageRange | undefined,
   signal: AbortSignal,
 ) {
-  const url = `${getPagePreviewUrl(page)}?start=${range.start}&end=${range.end}`;
+  const url = getPagePreviewUrl(page) + (range ? `?start=${range.start}&end=${range.end}` : '');
   const response = await fetch(url, { cache: 'no-store', signal });
   if (!response.ok || response.headers.get('Content-Type') !== 'image/png') {
-    throw new Error('Page preview unavailable.');
+    throw new DocumentApiError('Page preview unavailable.', response.status);
   }
   const status = response.headers.get('X-PDF-Highlight');
-  return { png: await response.blob(), highlightUnavailable: status === 'unavailable' };
+  return { png: await response.blob(), highlightUnavailable: range !== undefined && status !== 'applied' };
 }
 
 export async function getPageText(page: DocumentPageReference, signal: AbortSignal): Promise<string> {

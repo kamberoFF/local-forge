@@ -16,23 +16,36 @@ from verification.retrieval_fixture import FIXTURES, QUESTIONS, pdf_bytes
 
 
 def get_source(page, question, filename, number, path):
+    page.get_by_role("button", name="New chat", exact=True).click()
     page.get_by_role("textbox", name="Question").fill(question)
     page.get_by_role("button", name="Ask PDFs", exact=True).click()
-    citation = (
-        page.get_by_role("region", name="Answer")
-        .get_by_role("link", name=f"[1] {filename} · Page {number}", exact=True)
-        .first
-    )
+    turn = page.get_by_role("article", name=question, exact=True).last
+    citation = turn.get_by_role(
+        "link", name=f"[1] {filename} · Page {number}", exact=True
+    ).first
     expect(citation).to_be_visible(timeout=180_000)
     expect(citation).to_have_attribute(
         "href", re.compile(rf"^{path}\?start=\d+&end=\d+$")
     )
-    expect(citation).to_have_attribute("target", "_blank")
     expect(citation).to_have_text("[1]")
-    expect(page.get_by_text("Answer complete.", exact=True)).to_be_visible(
+    expect(turn.get_by_text("Answer complete.", exact=True)).to_be_visible(
         timeout=180_000
     )
     return citation
+
+
+def open_source_tab(context, page, citation):
+    citation.press("Enter")
+    viewer = page.get_by_role("region").filter(
+        has=page.get_by_role("button", name="Back to answer")
+    )
+    expect(viewer.get_by_role("heading").first).to_be_focused()
+    expect(viewer.get_by_role("img")).to_be_visible()
+    with context.expect_page() as new_tab:
+        viewer.get_by_role("link", name="Open in new tab").click()
+    viewer.get_by_role("button", name="Back to answer").press("Enter")
+    expect(citation).to_be_focused()
+    return new_tab.value
 
 
 def assert_same_raster(response, expected):
@@ -105,14 +118,18 @@ def check_marked_view(context, page, app, files):
             and url.query == f"start={start}&end={end}"
         )
 
-    with context.expect_event("response", predicate=matches_preview) as initial:
-        with context.expect_page() as new_tab:
-            citation.click()
-        source = new_tab.value
-    expect(source).to_have_url(f"{app}{href}")
+    with context.expect_event(
+        "response",
+        predicate=lambda response: (
+            response.frame.page != page and matches_preview(response)
+        ),
+    ) as initial:
+        source = open_source_tab(context, page, citation)
+    direct_url = re.compile(rf"^{re.escape(app + href)}#chat=[^&]+&citation=citation-")
+    expect(source).to_have_url(direct_url)
     mark = source.locator("main mark")
     passage = "\n".join(fixture.passage)
-    expect(mark).to_be_in_viewport()
+    expect(mark).to_be_visible()
     assert mark.text_content() == passage
     image = source.get_by_role("img", name=f"Original PDF page {number}")
     expect(image).to_be_visible()
@@ -123,8 +140,8 @@ def check_marked_view(context, page, app, files):
 
     with source.expect_response(matches_preview) as reloaded:
         source.reload()
-    expect(source).to_have_url(f"{app}{href}")
-    expect(mark).to_be_in_viewport()
+    expect(source).to_have_url(direct_url)
+    expect(mark).to_be_visible()
     assert mark.text_content() == passage
     expect(image).to_be_visible()
     assert (
@@ -134,6 +151,11 @@ def check_marked_view(context, page, app, files):
         assert_passage_pixels(reloaded.value, original, number, passage)
         == initial_pixels
     )
+    citation_id = citation.get_attribute("id")
+    source.get_by_role("link", name="Back to conversation").press("Enter")
+    expect(source.locator(f"#{citation_id}")).to_be_focused()
+    expect(source).to_have_url(f"{app}/ask")
+    source.close()
     expect(citation).to_be_visible()
     expect(page).to_have_url(f"{app}/ask")
 
@@ -161,9 +183,7 @@ def check_fallback_and_hostile(context, app, files):
     content = FIXTURES[filename][number - 1]
     citation = get_source(page, question, filename, number, path)
     expect(citation).to_have_attribute("href", f"{path}?start=0&end={len(content)}")
-    with context.expect_page() as new_tab:
-        citation.click()
-    source = new_tab.value
+    source = open_source_tab(context, page, citation)
     expect(source.locator("main mark")).to_have_text(content)
     expect(
         source.get_by_role("img", name=f"Original PDF page {number}")
@@ -172,7 +192,9 @@ def check_fallback_and_hostile(context, app, files):
     question, filename, number, _ = QUESTIONS["instruction"]
     path = f"/documents/{files[filename]['id']}/pages/{number}"
     get_source(page, question, filename, number, path)
-    answer = page.get_by_role("region", name="Answer")
+    answer = page.get_by_role("article", name=question, exact=True).last.get_by_role(
+        "region", name="Answer"
+    )
     expect(answer).to_contain_text(re.compile(r"\bbrass\b", re.I))
     for link in answer.get_by_role("link").all():
         expect(link).to_have_attribute(
@@ -226,9 +248,7 @@ def check_deleted_source(context, app):
             1,
             path,
         )
-        with context.expect_page() as new_tab:
-            citation.click()
-        source = new_tab.value
+        source = open_source_tab(context, page, citation)
         expect(source.locator("main mark")).to_have_text(passage)
         expect(source.get_by_role("img", name="Original PDF page 1")).to_be_visible()
         deleted = context.request.delete(endpoint)

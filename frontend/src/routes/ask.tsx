@@ -1,12 +1,14 @@
 import { Title } from '@solidjs/meta';
-import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, Switch } from 'solid-js';
+import { useLocation, useNavigate } from '@solidjs/router';
+import { createEffect, createMemo, createSignal, createUniqueId, For, Match, onSettled, Show, Switch } from 'solid-js';
 
 import { useChat } from '../features/chat/chat-context';
 import { generationMessages, outcomeMessages } from '../features/chat/chat-feedback';
 import type { ChatTurn, Conversation } from '../features/chat/history';
 import { buttonClass } from '../features/chat/WorkspaceShell';
-import { getLibraryReadiness, parseDocumentPage } from '../features/documents/api';
-import type { LibraryReadiness } from '../features/documents/api';
+import SourcePreview from '../features/documents/SourcePreview';
+import { getLibraryReadiness, parseDocumentPage, parsePageRange } from '../features/documents/api';
+import type { DocumentPageReference, LibraryReadiness, PageRange } from '../features/documents/api';
 import { paths } from '../router';
 
 const readinessMessages = {
@@ -104,7 +106,50 @@ function Readiness(props: { status: ReturnType<typeof useReadiness> }) {
   );
 }
 
-function Turn(props: { turn: ChatTurn; canRetry: boolean; focusComposer: () => void }) {
+type CitationSource = {
+  page: DocumentPageReference;
+  range: PageRange;
+  filename: string;
+  href: string;
+};
+
+function CitationPreview(props: { source: CitationSource; newTabHref: string; close: () => void }) {
+  const headingId = createUniqueId();
+  let heading: HTMLHeadingElement | undefined;
+  const focusHeading = () => heading?.focus();
+  onSettled(() => { focusHeading(); });
+
+  return (
+    <section
+      aria-labelledby={headingId}
+      class="min-h-0 min-w-0 flex-1 space-y-4 overflow-y-auto overscroll-contain bg-slate-50 p-4 lg:w-1/2 lg:flex-none lg:border-l lg:border-slate-200"
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          props.close();
+        }
+      }}
+    >
+      <h2 ref={heading} id={headingId} tabindex="-1" class="text-lg font-bold wrap-break-word">
+        {props.source.filename} · Page {props.source.page.pageNumber}
+      </h2>
+      <div class="flex flex-wrap items-center gap-3">
+        <button type="button" class={buttonClass} onClick={() => props.close()}>Back to answer</button>
+        <a class="text-sm font-medium text-sky-800 underline" href={props.newTabHref} target="_blank" rel="noopener">
+          Open in new tab
+        </a>
+      </div>
+      <SourcePreview page={props.source.page} range={props.source.range} focusHeading={focusHeading} />
+    </section>
+  );
+}
+
+function Turn(props: {
+  turn: ChatTurn;
+  canRetry: boolean;
+  focusComposer: () => void;
+  openSource: (source: CitationSource, trigger: HTMLAnchorElement) => void;
+}) {
   const chat = useChat();
   const outcome = () => props.turn.outcome === 'pending' && chat.active()?.id !== props.turn.attemptId
     ? 'interrupted'
@@ -132,25 +177,31 @@ function Turn(props: { turn: ChatTurn; canRetry: boolean; focusComposer: () => v
       <Show when={props.turn.paragraphs.length}>
         <section aria-label="Answer" class="space-y-3 rounded-2xl border border-slate-200 bg-white px-4 py-3">
           <For each={props.turn.paragraphs} keyed={false}>
-            {(paragraph) => (
+            {(paragraph, paragraphIndex) => (
               <div>
                 <p class="wrap-break-word whitespace-pre-wrap leading-relaxed">{paragraph().text}</p>
                 <Show when={paragraph().citations.length}>
                   <ul class="mt-2 flex flex-wrap gap-2" aria-label="Sources">
                     <For each={paragraph().citations}>
-                      {(citation) => {
+                      {(citation, citationIndex) => {
                         const number = () => citationNumbers().get(citation.chunkId);
                         const page = parseDocumentPage(citation.documentId, citation.pageNumber);
-                        const { start, end } = citation.displayRange;
-                        if (!page || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start) return null;
+                        const range = parsePageRange(citation.displayRange.start, citation.displayRange.end);
+                        if (!page || !range) return null;
+                        const filename = citation.filename || 'Uploaded PDF';
+                        const href = `${paths.documents(page.documentId).pages(page.pageNumber)}?start=${range.start}&end=${range.end}`;
                         return (
                           <li>
                             <a
-                              href={`${paths.documents(page.documentId).pages(page.pageNumber)}?start=${start}&end=${end}`}
-                              target="_blank"
-                              rel="noopener"
-                              aria-label={`[${number()}] ${citation.filename || 'Uploaded PDF'} · Page ${page.pageNumber}`}
+                              id={`citation-${props.turn.id}-${paragraphIndex}-${citationIndex()}`}
+                              href={href}
+                              aria-label={`[${number()}] ${filename} · Page ${page.pageNumber}`}
                               class="inline-block rounded-md bg-sky-50 px-2 py-1 text-sm font-medium text-sky-800 underline"
+                              onClick={(event) => {
+                                if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                                event.preventDefault();
+                                props.openSource({ page, range, filename, href }, event.currentTarget);
+                              }}
                             >
                               [{number()}]
                             </a>
@@ -263,14 +314,52 @@ function ChatActions(props: { conversation: Conversation; onDelete: () => void }
 
 export default function Ask() {
   const chat = useChat();
+  const location = useLocation();
+  const navigate = useNavigate();
   const readiness = useReadiness();
   const [questionError, setQuestionError] = createSignal('');
+  const [openCitation, setOpenCitation] = createSignal<{
+    source: CitationSource;
+    trigger: HTMLAnchorElement;
+    chatId: string | undefined;
+  }>();
+  const activeCitation = createMemo(() => {
+    const citation = openCitation();
+    return citation?.chatId === chat.selectedId() ? citation : undefined;
+  });
   const canSend = () => !chat.loading() && !chat.active() &&
     (chat.mode() === 'general' || readiness.current() === 'ready');
   const selectedAttempt = () => chat.active()?.chatId === chat.selectedId() && !!chat.active();
   let questionField: HTMLTextAreaElement | undefined;
   let transcript: HTMLDivElement | undefined;
   let followTranscript = true;
+
+  createEffect(
+    () => {
+      const anchor = location.hash.slice(1);
+      if (anchor !== 'conversation-transcript' && !anchor.startsWith('citation-')) return;
+      if (chat.loading()) return;
+      const requested = new URLSearchParams(location.search).get('chat');
+      const select = requested && requested !== chat.selectedId() && chat.chats().some(({ id }) => id === requested)
+        ? requested
+        : undefined;
+      return { anchor, select };
+    },
+    (destination) => {
+      if (!destination) return;
+      const frame = requestAnimationFrame(() => {
+        if (destination.select) {
+          chat.select(destination.select);
+          return;
+        }
+        const target = document.getElementById(destination.anchor);
+        if (target && transcript?.contains(target)) target.focus();
+        else transcript?.focus();
+        void navigate(paths.ask(), { replace: true, scroll: false });
+      });
+      return () => cancelAnimationFrame(frame);
+    },
+  );
 
   createEffect(
     () => ({ id: chat.selectedId(), turns: chat.selected()?.turns }),
@@ -284,8 +373,20 @@ export default function Ask() {
     () => chat.selectedId(),
     () => {
       if (questionField) questionField.value = '';
+      setOpenCitation(undefined);
     },
   );
+
+  function closeCitation() {
+    const citation = activeCitation();
+    setOpenCitation(undefined);
+    requestAnimationFrame(() => {
+      if (activeCitation()) return;
+      const trigger = citation?.trigger;
+      if (trigger?.isConnected) trigger.focus();
+      else questionField?.focus();
+    });
+  }
 
   function submit(event: SubmitEvent) {
     event.preventDefault();
@@ -303,84 +404,105 @@ export default function Ask() {
   }
 
   return (
-    <main class="flex h-full min-h-0 flex-col bg-slate-50">
+    <main class="flex h-full min-h-0 bg-slate-50">
       <Title>{chat.mode() === 'pdfs' ? 'Ask PDFs' : 'General chat'} | Local Forge</Title>
-      <header class="shrink-0 border-b border-slate-200 bg-white px-3 sm:px-6">
-        <div class="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2 py-2 sm:py-3">
-          <div class="min-w-0">
-            <Show when={chat.selected()}>
-              {(selected) => <p class="text-xs font-medium text-slate-600">{selected().mode === 'pdfs' ? 'Ask PDFs' : 'General chat'}</p>}
-            </Show>
-            <h1 class="text-lg font-bold wrap-break-word sm:text-xl">{chat.selected()?.title ?? (chat.mode() === 'pdfs' ? 'Ask PDFs' : 'General chat')}</h1>
-          </div>
-          <Show when={chat.selected()}>
-            {(selected) => <ChatActions conversation={selected()} onDelete={() => questionField?.focus()} />}
-          </Show>
-        </div>
-      </header>
-      <div
-        ref={transcript}
-        role="region"
-        aria-label="Conversation transcript"
-        tabindex="0"
-        class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-sky-700 sm:px-6"
-        onScroll={(event) => {
-          const element = event.currentTarget;
-          followTranscript = element.scrollHeight - element.scrollTop - element.clientHeight < 48;
-        }}
-      >
-        <div class="mx-auto max-w-3xl space-y-6 py-4 sm:py-6">
-          <For each={chat.selected()?.turns} keyed={(turn) => turn.id}>
-            {(turn) => <Turn turn={turn()} canRetry={canSend()} focusComposer={() => questionField?.focus()} />}
-          </For>
-        </div>
-      </div>
-      <form class="shrink-0 border-t border-slate-200 bg-white px-3 py-2 sm:px-6 sm:py-3" onSubmit={submit}>
-        <div class="mx-auto max-w-3xl space-y-2">
-          <Show when={!chat.selected()}>
-            <label class="flex items-center gap-2 text-sm font-medium">
-              Chat mode
-              <select class="rounded-lg border border-slate-300 bg-white p-1.5" value={chat.mode()} onChange={(event) => {
-                chat.setDraftMode(event.currentTarget.value === 'general' ? 'general' : 'pdfs');
-              }}>
-                <option value="pdfs">Ask PDFs</option>
-                <option value="general">General chat</option>
-              </select>
-            </label>
-          </Show>
-          <div class="flex items-end gap-2">
-            <div class="min-w-0 flex-1">
-              <label for="question" class="sr-only">Question</label>
-              <textarea
-                ref={questionField}
-                id="question"
-                name="question"
-                rows={2}
-                placeholder="Enter a question"
-                required
-                aria-describedby={chat.mode() === 'pdfs' ? 'library-readiness' : undefined}
-                class="block w-full resize-none rounded-xl border border-slate-300 p-2.5"
-                onInput={() => setQuestionError('')}
-              />
+      <div class={{ 'min-h-0 min-w-0 flex-1 flex-col': true, 'hidden lg:flex': !!activeCitation(), flex: !activeCitation() }}>
+        <header class="shrink-0 border-b border-slate-200 bg-white px-3 sm:px-6">
+          <div class="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2 py-2 sm:py-3">
+            <div class="min-w-0">
+              <Show when={chat.selected()}>
+                {(selected) => <p class="text-xs font-medium text-slate-600">{selected().mode === 'pdfs' ? 'Ask PDFs' : 'General chat'}</p>}
+              </Show>
+              <h1 class="text-lg font-bold wrap-break-word sm:text-xl">{chat.selected()?.title ?? (chat.mode() === 'pdfs' ? 'Ask PDFs' : 'General chat')}</h1>
             </div>
-            <Show when={selectedAttempt()} fallback={
-              <button type="submit" disabled={!canSend()} class="rounded-lg bg-slate-900 px-3 py-2 text-sm font-semibold text-white hover:bg-slate-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-700 disabled:opacity-50">
-                {chat.mode() === 'pdfs' ? 'Ask PDFs' : 'Send'}
-              </button>
-            }>
-              <button type="button" class={buttonClass} onClick={() => {
-                chat.stop();
-                questionField?.focus();
-              }}>Stop</button>
+            <Show when={chat.selected()}>
+              {(selected) => <ChatActions conversation={selected()} onDelete={() => questionField?.focus()} />}
             </Show>
           </div>
-          <Show when={questionError()}><p role="alert" class="text-sm text-red-700">{questionError()}</p></Show>
-          <Show when={chat.active() && !selectedAttempt()}>
-            <button type="button" class="text-sm font-medium text-sky-800 underline" onClick={() => chat.select(chat.active()?.chatId)}>Return to answering chat</button>
-          </Show>
-          <Show when={chat.mode() === 'pdfs'}><Readiness status={readiness} /></Show>
+        </header>
+        <div
+          ref={transcript}
+          id="conversation-transcript"
+          role="region"
+          aria-label="Conversation transcript"
+          tabindex="0"
+          class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-sky-700 sm:px-6"
+          onScroll={(event) => {
+            const element = event.currentTarget;
+            followTranscript = element.scrollHeight - element.scrollTop - element.clientHeight < 48;
+          }}
+        >
+          <div class="mx-auto max-w-3xl space-y-6 py-4 sm:py-6">
+            <For each={chat.selected()?.turns} keyed={(turn) => turn.id}>
+              {(turn) => (
+                <Turn
+                  turn={turn()}
+                  canRetry={canSend()}
+                  focusComposer={() => questionField?.focus()}
+                  openSource={(source, trigger) => setOpenCitation({ source, trigger, chatId: chat.selectedId() })}
+                />
+              )}
+            </For>
+          </div>
         </div>
-      </form>
+        <form class="shrink-0 border-t border-slate-200 bg-white px-3 py-2 sm:px-6 sm:py-3" onSubmit={submit}>
+          <div class="mx-auto max-w-3xl space-y-2">
+            <Show when={!chat.selected()}>
+              <label class="flex items-center gap-2 text-sm font-medium">
+                Chat mode
+                <select class="rounded-lg border border-slate-300 bg-white p-1.5" value={chat.mode()} onChange={(event) => {
+                  chat.setDraftMode(event.currentTarget.value === 'general' ? 'general' : 'pdfs');
+                }}>
+                  <option value="pdfs">Ask PDFs</option>
+                  <option value="general">General chat</option>
+                </select>
+              </label>
+            </Show>
+            <div class="flex items-end gap-2">
+              <div class="min-w-0 flex-1">
+                <label for="question" class="sr-only">Question</label>
+                <textarea
+                  ref={questionField}
+                  id="question"
+                  name="question"
+                  rows={2}
+                  placeholder="Enter a question"
+                  required
+                  aria-describedby={chat.mode() === 'pdfs' ? 'library-readiness' : undefined}
+                  class="block w-full resize-none rounded-xl border border-slate-300 p-2.5"
+                  onInput={() => setQuestionError('')}
+                />
+              </div>
+              <Show when={selectedAttempt()} fallback={
+                <button type="submit" disabled={!canSend()} class="rounded-lg bg-slate-900 px-3 py-2 text-sm font-semibold text-white hover:bg-slate-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-700 disabled:opacity-50">
+                  {chat.mode() === 'pdfs' ? 'Ask PDFs' : 'Send'}
+                </button>
+              }>
+                <button type="button" class={buttonClass} onClick={() => {
+                  chat.stop();
+                  questionField?.focus();
+                }}>Stop</button>
+              </Show>
+            </div>
+            <Show when={questionError()}><p role="alert" class="text-sm text-red-700">{questionError()}</p></Show>
+            <Show when={chat.active() && !selectedAttempt()}>
+              <button type="button" class="text-sm font-medium text-sky-800 underline" onClick={() => chat.select(chat.active()?.chatId)}>Return to answering chat</button>
+            </Show>
+            <Show when={chat.mode() === 'pdfs'}><Readiness status={readiness} /></Show>
+          </div>
+        </form>
+      </div>
+      <Show when={activeCitation()} keyed>
+        {(current) => (
+          <CitationPreview
+            source={current.source}
+            newTabHref={current.chatId
+              ? `${current.source.href}#${new URLSearchParams({ chat: current.chatId, citation: current.trigger.id })}`
+              : current.source.href}
+            close={closeCitation}
+          />
+        )}
+      </Show>
     </main>
   );
 }
