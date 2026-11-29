@@ -1,9 +1,12 @@
 import { captureArtifact, expectNoDiagnostics } from '@solidjs/diagnostics';
 import { cleanup, fireEvent, render, waitFor, within } from '@solidjs/testing-library';
 import { IDBFactory, IDBObjectStore } from 'fake-indexeddb';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 
 import App from '../../App';
+import { openHistory } from '../chat/history';
+import { isDocumentId } from './api';
+import type { DocumentScope } from './document-scope';
 
 const documentId = '452f9921-9ca2-4faf-b803-ae31c8b81f18';
 const citation = {
@@ -85,6 +88,318 @@ async function ask(view: ReturnType<typeof renderApp>, question: string) {
   fireEvent.click(submit);
 }
 
+const readyPdf = {
+  document_id: documentId,
+  filename: '<img src=x onerror=alert(1)>.pdf',
+  status: 'completed',
+  attempts: 1,
+  page_count: 2,
+  index: { status: 'ready', attempts: 1 },
+};
+const otherPdf = { ...readyPdf, document_id: '54ab53f9-6cd7-4665-90a2-4f86a0300745', filename: 'Second.pdf' };
+const manyPdfs = Array.from({ length: 21 }, (_, index) => ({
+  ...readyPdf,
+  document_id: `54ab53f9-6cd7-4665-90a2-${String(index).padStart(12, '0')}`,
+  filename: `Ready PDF ${index + 1}.pdf`,
+}));
+
+async function openScope(view: ReturnType<typeof renderApp>, name = /^PDF scope, /) {
+  const trigger = await view.findByRole('button', { name });
+  await waitFor(() => expect(trigger).toBeEnabled());
+  fireEvent.click(trigger);
+  return within(await view.findByRole('dialog', { name: 'Choose PDFs to ask' }));
+}
+
+async function choosePdfs(view: ReturnType<typeof renderApp>, filenames: readonly string[]) {
+  const dialog = await openScope(view);
+  for (const filename of filenames) {
+    const checkbox = await dialog.findByRole('checkbox', { name: filename });
+    fireEvent.click(checkbox);
+    await waitFor(() => expect(checkbox).toBeChecked());
+  }
+  const apply = dialog.getByRole('button', { name: 'Use selected PDFs' });
+  await waitFor(() => expect(apply).toBeEnabled());
+  fireEvent.click(apply);
+  await waitFor(() => expect(view.queryByRole('dialog', { name: 'Choose PDFs to ask' })).toBeNull());
+}
+
+async function chooseAllPdfs(view: ReturnType<typeof renderApp>) {
+  fireEvent.click((await openScope(view)).getByRole('button', { name: 'Use all indexed PDFs' }));
+  await view.findByRole('button', { name: 'PDF scope, All indexed PDFs' });
+}
+
+test('keeps follow-ups within contiguous turns in the same set and retries using the saved scope', async () => {
+  const fetchDocument = stubApi((path, init) => {
+    if (path === '/api/documents') return Response.json({ items: [readyPdf, otherPdf], next_cursor: null });
+    if (init.body === JSON.stringify({ question: 'Switch to all' })) return Response.json({}, { status: 503 });
+    const records = [paragraph, answered].map((record) => JSON.stringify(record)).join('\n') + '\n';
+    return new Response(records, { headers: { 'Content-Type': 'application/x-ndjson' } });
+  });
+  const view = renderApp();
+  await choosePdfs(view, [readyPdf.filename, otherPdf.filename]);
+  await ask(view, 'Two PDFs');
+  const first = within(view.getByRole('article', { name: 'Two PDFs' }));
+  await first.findByText('Answer complete.');
+  expect(first.getByText(/PDF scope/)).toHaveTextContent(readyPdf.filename);
+  expect(first.getByText(/PDF scope/)).toHaveTextContent(otherPdf.filename);
+
+  await chooseAllPdfs(view);
+  await choosePdfs(view, [otherPdf.filename, readyPdf.filename]);
+  await ask(view, 'Same two PDFs');
+  const second = within(view.getByRole('article', { name: 'Same two PDFs' }));
+  await second.findByText('Answer complete.');
+  await chooseAllPdfs(view);
+  await ask(view, 'Switch to all');
+  await within(view.getByRole('article', { name: 'Switch to all' })).findByRole('alert');
+  await choosePdfs(view, [readyPdf.filename, otherPdf.filename]);
+  await ask(view, 'Two PDFs after intervening turn');
+  await within(view.getByRole('article', { name: 'Two PDFs after intervening turn' })).findByText('Answer complete.');
+
+  view.unmount();
+  const restored = renderApp();
+  expect(await restored.findByRole('button', { name: 'PDF scope, 2 selected PDFs' })).toBeEnabled();
+  const restoredSecond = within(restored.getByRole('article', { name: 'Same two PDFs' }));
+  expect(restoredSecond.getByText(/PDF scope/)).toHaveTextContent(otherPdf.filename);
+  fireEvent.click(within(restored.getByRole('article', { name: 'Switch to all' })).getByRole('button', { name: 'Retry' }));
+  await waitFor(() => expect(fetchDocument.mock.calls.filter(([path]) => path === '/api/documents/ask')).toHaveLength(5));
+  const bodies = fetchDocument.mock.calls.filter(([path]) => path === '/api/documents/ask')
+    .map(([, init]) => JSON.parse(String(init.body)));
+  expect(bodies).toEqual([
+    { question: 'Two PDFs', document_ids: [documentId, otherPdf.document_id] },
+    {
+      question: 'Same two PDFs',
+      document_ids: [otherPdf.document_id, documentId],
+      history: [
+        { role: 'user', content: 'Two PDFs' },
+        { role: 'assistant', content: paragraph.text },
+      ],
+    },
+    { question: 'Switch to all' },
+    { question: 'Two PDFs after intervening turn', document_ids: [documentId, otherPdf.document_id] },
+    { question: 'Switch to all' },
+  ]);
+});
+
+test('restores a legacy Ask PDFs turn as all indexed PDFs and uses it in an all-library follow-up', async () => {
+  const storage = await openHistory();
+  await storage.create({
+    id: 'legacy-chat', mode: 'pdfs', title: 'Legacy chat', updatedAt: 1,
+    turns: [{ id: 'legacy-turn', attemptId: 'legacy-turn', question: 'Old question', outcome: 'answered',
+      paragraphs: [{ text: 'Old answer.', citations: [] }] }],
+  });
+  storage.close();
+  const fetchDocument = stubApi(() => Response.json({}, { status: 503 }));
+  const view = renderApp();
+  expect(await view.findByRole('button', { name: 'PDF scope, All indexed PDFs' })).toBeInTheDocument();
+  const turn = within(await view.findByRole('article', { name: 'Old question' }));
+  expect(turn.getByText(/PDF scope/)).toHaveTextContent('All indexed PDFs');
+  await ask(view, 'A legacy follow-up');
+  await waitFor(() => expect(fetchDocument).toHaveBeenCalledWith('/api/documents/ask', expect.objectContaining({
+    body: JSON.stringify({
+      question: 'A legacy follow-up',
+      history: [
+        { role: 'user', content: 'Old question' },
+        { role: 'assistant', content: 'Old answer.' },
+      ],
+    }),
+  })));
+});
+
+test('preserves a selected turn and its partial answer when the scope becomes unavailable', async () => {
+  const stream = answerStream();
+  let unavailable = false;
+  const fetchDocument = stubApi((path, init) => {
+    if (path === '/api/documents') {
+      return Response.json({ items: unavailable ? [otherPdf] : [readyPdf, otherPdf], next_cursor: null });
+    }
+    return init.body === JSON.stringify({ question: 'Question for one PDF', document_ids: [documentId] })
+      ? stream.response : Response.json({}, { status: 503 });
+  });
+  const view = renderApp();
+  await choosePdfs(view, [readyPdf.filename]);
+  await ask(view, 'Question for one PDF');
+  await stream.write(paragraph);
+  await view.findByText(paragraph.text);
+  await chooseAllPdfs(view);
+  unavailable = true;
+  await stream.write({ type: 'error', code: 'scope_unavailable', message: 'Private server detail' });
+  const turn = within(view.getByRole('article', { name: 'Question for one PDF' }));
+  expect(await turn.findByRole('alert')).toHaveTextContent('Your selected PDFs are unavailable.');
+  expect(turn.getByText(paragraph.text)).toBeInTheDocument();
+  expect(turn.getByText(/PDF scope/)).toHaveTextContent(readyPdf.filename);
+  expect(view.queryByText('Private server detail')).toBeNull();
+  expect(view.getByRole('button', { name: 'PDF scope, All indexed PDFs' })).toBeInTheDocument();
+
+  fireEvent.click(turn.getByRole('button', { name: 'Refresh library and choose PDFs' }));
+  const updated = within(await view.findByRole('dialog', { name: 'Choose PDFs to ask' }));
+  const checkbox = await updated.findByRole('checkbox', { name: otherPdf.filename });
+  expect(updated.queryByRole('checkbox', { name: readyPdf.filename })).toBeNull();
+  fireEvent.click(checkbox);
+  const apply = updated.getByRole('button', { name: 'Use selected PDFs' });
+  await waitFor(() => expect(apply).toBeEnabled());
+  fireEvent.click(apply);
+  await waitFor(() => expect(view.queryByRole('dialog', { name: 'Choose PDFs to ask' })).toBeNull());
+  await ask(view, 'New turn with a different PDF');
+  await waitFor(() => expect(fetchDocument).toHaveBeenCalledWith('/api/documents/ask', expect.objectContaining({
+    body: JSON.stringify({ question: 'New turn with a different PDF', document_ids: [otherPdf.document_id] }),
+  })));
+  await within(view.getByRole('article', { name: 'New turn with a different PDF' })).findByRole('alert');
+
+  view.unmount();
+  const restored = renderApp();
+  const saved = within(await restored.findByRole('article', { name: 'Question for one PDF' }));
+  expect(saved.getByRole('alert')).toHaveTextContent('Your selected PDFs are unavailable.');
+  expect(saved.getByText(paragraph.text)).toBeInTheDocument();
+  expect(saved.getByText(/PDF scope/)).toHaveTextContent(readyPdf.filename);
+});
+
+test.each(['scope_unavailable', 'another_error'])('recognizes the conflict code %s', async (code) => {
+  stubApi((path) => path === '/api/documents'
+    ? Response.json({ items: [readyPdf], next_cursor: null })
+    : Response.json({ detail: 'Private server detail', code }, { status: 409 }));
+  const view = renderApp();
+  await choosePdfs(view, [readyPdf.filename]);
+  await ask(view, 'Unavailable PDF');
+  expect(await view.findByRole('alert')).toHaveTextContent(
+    code === 'scope_unavailable' ? 'Your selected PDFs are unavailable.' : 'Could not start an answer.',
+  );
+});
+
+test('selects a ready PDF beyond an empty page and sends its ID', async () => {
+  const fetchDocument = stubApi((path) => {
+    if (path === '/api/documents') {
+      return Response.json({
+        items: [{ ...readyPdf, status: 'processing', filename: 'Still processing.pdf' }],
+        next_cursor: 'older',
+      });
+    }
+    if (path === '/api/documents?cursor=older') {
+      return Response.json({ items: [readyPdf], next_cursor: null });
+    }
+    return Response.json({}, { status: 503 });
+  });
+  const view = renderApp();
+  const trigger = await view.findByRole('button', { name: 'PDF scope, All indexed PDFs' });
+  await waitFor(() => expect(trigger).toBeEnabled());
+  trigger.focus();
+  fireEvent.click(trigger);
+  const dialog = within(await view.findByRole('dialog', { name: 'Choose PDFs to ask' }));
+  expect(dialog.getByRole('heading', { name: 'Choose PDFs to ask' })).toHaveFocus();
+  expect(dialog.queryByRole('checkbox', { name: 'Still processing.pdf' })).toBeNull();
+  const more = await dialog.findByRole('button', { name: 'Load more PDFs' });
+  more.focus();
+  fireEvent.click(more);
+  const choice = await dialog.findByRole('checkbox', { name: readyPdf.filename });
+  await waitFor(() => expect(choice).toHaveFocus());
+  fireEvent.click(choice);
+  expect(view.container.querySelector('img')).toBeNull();
+  const apply = dialog.getByRole('button', { name: 'Use selected PDFs' });
+  await waitFor(() => expect(apply).toBeEnabled());
+  fireEvent.click(apply);
+  await waitFor(() => expect(trigger).toHaveAccessibleName('PDF scope, 1 selected PDF'));
+  expect(trigger).toHaveFocus();
+  await ask(view, 'Question for a selected PDF');
+  await waitFor(() => expect(fetchDocument).toHaveBeenCalledWith('/api/documents/ask', expect.objectContaining({
+    body: JSON.stringify({ question: 'Question for a selected PDF', document_ids: [documentId] }),
+  })));
+});
+
+test('shows loading and retry feedback, limits selection to 20 PDFs, and cancels without applying', async () => {
+  const delayed = Promise.withResolvers<Response>();
+  let requested = false;
+  stubApi(() => {
+    if (!requested) {
+      requested = true;
+      return delayed.promise;
+    }
+    return Response.json({ items: manyPdfs, next_cursor: null });
+  });
+  const view = renderApp();
+  const trigger = await view.findByRole('button', { name: 'PDF scope, All indexed PDFs' });
+  const dialog = await openScope(view);
+  expect(dialog.getByText('Loading ready PDFs…')).toHaveAttribute('role', 'status');
+  delayed.resolve(Response.json({}, { status: 503 }));
+  expect(await dialog.findByRole('alert')).toHaveTextContent('Could not load ready PDFs.');
+  fireEvent.click(dialog.getByRole('button', { name: 'Retry loading PDFs' }));
+  const checkboxes = await dialog.findAllByRole('checkbox');
+  expect(checkboxes).toHaveLength(21);
+  for (const checkbox of checkboxes.slice(0, 20)) {
+    fireEvent.click(checkbox);
+    await waitFor(() => expect(checkbox).toBeChecked());
+  }
+  expect(dialog.getByText('20 of 20 selected')).toBeInTheDocument();
+  expect(checkboxes[20]).toBeDisabled();
+  fireEvent.click(checkboxes[0]);
+  await waitFor(() => expect(checkboxes[20]).toBeEnabled());
+  const modal = view.getByRole('dialog', { name: 'Choose PDFs to ask' });
+  fireEvent(modal, new Event('cancel', { cancelable: true }));
+  await waitFor(() => expect(modal).not.toBeInTheDocument());
+  expect(trigger).toHaveFocus();
+  expect(trigger).toHaveAccessibleName('PDF scope, All indexed PDFs');
+});
+
+test('ignores an older page arriving after dismissing and reopening the picker', async () => {
+  const delayed = Promise.withResolvers<Response>();
+  let catalogReads = 0;
+  const requests = stubApi((path) => {
+    if (path === '/api/documents?cursor=stale-page') return delayed.promise;
+    if (++catalogReads === 1) return Response.json({ items: [], next_cursor: 'stale-page' });
+    return Response.json({ items: [otherPdf], next_cursor: null });
+  });
+  const view = renderApp();
+  const first = await openScope(view);
+  fireEvent.click(await first.findByRole('button', { name: 'Load more PDFs' }));
+  await waitFor(() => expect(requests).toHaveBeenCalledWith('/api/documents?cursor=stale-page', expect.anything()));
+  fireEvent.click(first.getByRole('button', { name: 'Cancel' }));
+  const reopen = await openScope(view);
+  expect(await reopen.findByRole('checkbox', { name: otherPdf.filename })).toBeInTheDocument();
+  const staleResponse = Response.json({ items: [readyPdf], next_cursor: null });
+  const read = vi.spyOn(staleResponse, 'json');
+  delayed.resolve(staleResponse);
+  await waitFor(() => expect(read).toHaveBeenCalledOnce());
+  expect(reopen.queryByRole('checkbox', { name: readyPdf.filename })).toBeNull();
+  const olderRequest = requests.mock.calls.find(([path]) => path === '/api/documents?cursor=stale-page');
+  expect(olderRequest?.[1]?.signal?.aborted).toBe(true);
+});
+
+test('budgets a scoped retry using the saved selection and newest eligible prior turn', async () => {
+  const fetchDocument = stubApi(() => Response.json({}, { status: 503 }));
+  const documents = manyPdfs.slice(0, 20).flatMap(({ document_id, filename }) =>
+    isDocumentId(document_id) ? [{ document_id, filename }] : []);
+  const [first, ...remaining] = documents;
+  if (!first) throw new Error('Expected a ready PDF fixture');
+  const scope = { kind: 'selected', documents: [first, ...remaining] } satisfies DocumentScope;
+  const escaped = '"'.repeat(767);
+  const paragraphs = [{ text: escaped + 'A', citations: [] }];
+  const storage = await openHistory();
+  await storage.create({
+    id: 'budget-chat', title: 'Budget chat', mode: 'pdfs', updatedAt: 1,
+    turns: [
+      { id: 'older', attemptId: 'older', question: escaped + '1', scope, paragraphs, outcome: 'answered' },
+      { id: 'recent', attemptId: 'recent', question: escaped + '2', scope, paragraphs, outcome: 'answered' },
+      { id: 'retry', attemptId: 'retry', question: escaped + '3', scope, paragraphs: [], outcome: 'failed' },
+      { id: 'all', attemptId: 'all', question: 'Subsequent all-library question', paragraphs, outcome: 'answered' },
+    ],
+  });
+  storage.close();
+  const view = renderApp();
+  const retryTurn = within(await view.findByRole('article', { name: escaped + '3' }));
+  expect(view.getByRole('button', { name: 'PDF scope, All indexed PDFs' })).toBeInTheDocument();
+  const retry = retryTurn.getByRole('button', { name: 'Retry' });
+  await waitFor(() => expect(retry).toBeEnabled());
+  fireEvent.click(retry);
+  const body = JSON.stringify({
+    question: escaped + '3',
+    document_ids: manyPdfs.slice(0, 20).map(({ document_id }) => document_id),
+    history: [
+      { role: 'user', content: escaped + '2' },
+      { role: 'assistant', content: escaped + 'A' },
+    ],
+  });
+  expect(new TextEncoder().encode(body).length).toBeLessThanOrEqual(8192);
+  await waitFor(() => expect(fetchDocument).toHaveBeenCalledWith('/api/documents/ask', expect.objectContaining({ body })));
+});
+
 test('sends completed preceding turns for follow-ups and retries only', async () => {
   const first = answerStream();
   const interrupted = answerStream();
@@ -133,6 +448,20 @@ test('sends completed preceding turns for follow-ups and retries only', async ()
 });
 
 beforeEach(() => vi.stubGlobal('indexedDB', new IDBFactory()));
+
+const missingModalMethods = typeof HTMLDialogElement.prototype.showModal !== 'function';
+beforeAll(() => {
+  if (!missingModalMethods) return;
+  Object.defineProperties(HTMLDialogElement.prototype, {
+    showModal: { configurable: true, value(this: HTMLDialogElement) { this.open = true; } },
+    close: { configurable: true, value(this: HTMLDialogElement) { this.open = false; } },
+  });
+});
+afterAll(() => {
+  if (!missingModalMethods) return;
+  Reflect.deleteProperty(HTMLDialogElement.prototype, 'showModal');
+  Reflect.deleteProperty(HTMLDialogElement.prototype, 'close');
+});
 
 afterEach(() => {
   cleanup();
@@ -427,6 +756,7 @@ test('streams General chat in an empty library and restores its mode', async () 
   fireEvent.input(view.getByRole('textbox', { name: 'Question' }), { target: { value: 'General question' } });
   const send = await view.findByRole('button', { name: 'Send' });
   await waitFor(() => expect(send).toBeEnabled());
+  expect(view.queryByRole('button', { name: /^PDF scope, / })).toBeNull();
   fireEvent.click(send);
   await waitFor(() => expect(fetchDocument).toHaveBeenCalledWith('/api/chat', expect.objectContaining({
     body: JSON.stringify({ prompt: 'General question' }),

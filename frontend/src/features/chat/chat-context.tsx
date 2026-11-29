@@ -2,12 +2,13 @@ import { createContext, createSignal, onSettled, useContext } from 'solid-js';
 import type { ParentProps } from 'solid-js';
 
 import { StreamInterrupted } from '../../ndjson';
-import { askDocuments } from '../documents/answer-api';
+import { askDocuments, DocumentScopeUnavailable } from '../documents/answer-api';
 import { DocumentApiError } from '../documents/api';
+import type { DocumentScope } from '../documents/document-scope';
 import { askGeneral, GeneralChatUnavailable } from './chat-api';
 import type { generationMessages } from './chat-feedback';
 import { recentHistory } from './conversation-input';
-import { openHistory } from './history';
+import { openHistory, turnScope } from './history';
 import type { ChatMode, ChatTurn, Conversation, TurnOutcome } from './history';
 
 type GenerationStage = keyof typeof generationMessages;
@@ -23,6 +24,7 @@ function createWorkspace() {
   const [chats, setChats] = createSignal<Conversation[]>([]);
   const [selectedId, setSelectedId] = createSignal<string>();
   const [draftMode, setDraftMode] = createSignal<ChatMode>('pdfs');
+  const [scopeOverride, setScope] = createSignal<DocumentScope>();
   const [loading, setLoading] = createSignal(true);
   const [storageError, setStorageError] = createSignal('');
   const [active, setActive] = createSignal<Attempt>();
@@ -30,6 +32,7 @@ function createWorkspace() {
   const [stage, setStage] = createSignal<GenerationStage>('preparing');
   const selected = () => chats().find((chat) => chat.id === selectedId());
   const mode = () => selected()?.mode ?? draftMode();
+  const composerScope = () => scopeOverride() ?? turnScope(selected()?.turns.at(-1));
   const generation = () => {
     const target = lastGeneration();
     if (!target) return;
@@ -86,11 +89,13 @@ function createWorkspace() {
   }
 
   function select(id: string | undefined) {
+    if (id !== selectedId()) setScope(undefined);
     setSelectedId(id);
     void persist((storage) => storage.select(id));
   }
 
   function newChat(mode: ChatMode = 'pdfs') {
+    setScope(undefined);
     setDraftMode(mode);
     select(undefined);
   }
@@ -124,6 +129,7 @@ function createWorkspace() {
     if (!await persist((storage) => storage.remove(id))) return false;
     setChats((items) => items.filter((chat) => chat.id !== id));
     if (selectedId() === id) {
+      setScope(undefined);
       setDraftMode('pdfs');
       setSelectedId(undefined);
     }
@@ -160,11 +166,12 @@ function createWorkspace() {
       await saved;
       if (!current()) return;
       setStage('requesting');
-      const context = recentHistory(preceding);
       if (chat.mode === 'pdfs') {
+        const scope = turnScope(turn);
+        const context = recentHistory(preceding, scope);
         let paragraphs: ChatTurn['paragraphs'] = [];
         for await (const event of askDocuments({
-          question: turn.question, history: context, signal,
+          question: turn.question, scope, history: context, signal,
           onProgress: (stage) => {
             if (!signal.aborted) setStage(stage);
           },
@@ -180,7 +187,7 @@ function createWorkspace() {
       } else {
         let text = '';
         for await (const event of askGeneral({
-          prompt: turn.question, history: context, signal,
+          prompt: turn.question, history: recentHistory(preceding), signal,
           onReady: () => {
             if (!signal.aborted) setStage('preparing');
           },
@@ -198,6 +205,7 @@ function createWorkspace() {
       if (current()) {
         if (error instanceof StreamInterrupted) outcome = 'interrupted';
         if (error instanceof DocumentApiError || error instanceof GeneralChatUnavailable) outcome = 'unavailable';
+        if (error instanceof DocumentScopeUnavailable) outcome = 'scope_unavailable';
       }
     } finally {
       if (current()) {
@@ -210,7 +218,10 @@ function createWorkspace() {
   function submit(question: string) {
     if (active() || loading()) return;
     const id = crypto.randomUUID();
-    const turn: ChatTurn = { id, attemptId: id, question, outcome: 'pending', paragraphs: [] };
+    const turn: ChatTurn = {
+      id, attemptId: id, question, outcome: 'pending', paragraphs: [],
+      ...(mode() === 'pdfs' ? { scope: composerScope() } : {}),
+    };
     const existing = selected();
     const updatedAt = Date.now();
     if (existing) {
@@ -250,7 +261,7 @@ function createWorkspace() {
 
   return {
     chats, selected, selectedId, loading, storageError, active, stage, generation,
-    mode, setDraftMode, newChat, select, rename, remove, submit, stop, retry,
+    mode, setDraftMode, composerScope, setScope, newChat, select, rename, remove, submit, stop, retry,
   };
 }
 

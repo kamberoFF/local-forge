@@ -1,11 +1,16 @@
 import type { AnswerParagraph } from '../documents/answer-api';
+import { allIndexedPdfs } from '../documents/document-scope';
+import type { DocumentScope } from '../documents/document-scope';
 
 export type ChatMode = 'pdfs' | 'general';
-export type TurnOutcome = 'pending' | 'answered' | 'insufficient' | 'unavailable' | 'failed' | 'stopped' | 'interrupted';
+export type TurnOutcome =
+  | 'pending' | 'answered' | 'insufficient' | 'unavailable' | 'scope_unavailable'
+  | 'failed' | 'stopped' | 'interrupted';
 export type ChatTurn = {
   id: string;
   attemptId: string;
   question: string;
+  scope?: DocumentScope;
   outcome: TurnOutcome;
   paragraphs: Pick<AnswerParagraph, 'text' | 'citations'>[];
 };
@@ -16,6 +21,10 @@ export type Conversation = {
   updatedAt: number;
   turns: ChatTurn[];
 };
+
+export function turnScope(turn: ChatTurn | undefined): DocumentScope {
+  return turn?.scope ?? allIndexedPdfs;
+}
 
 const chatStore = 'chats';
 const selectionStore = 'selection';

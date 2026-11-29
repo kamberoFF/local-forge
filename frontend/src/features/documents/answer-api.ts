@@ -3,6 +3,7 @@ import type { DocumentPageReference } from './api';
 import { readNdjson } from '../../ndjson';
 import { conversationBody } from '../chat/conversation-input';
 import type { HistoryTurn } from '../chat/conversation-input';
+import type { DocumentScope } from './document-scope';
 
 type Citation = DocumentPageReference & {
   chunkId: string;
@@ -19,7 +20,10 @@ export type AnswerParagraph = {
 type AnswerEvent =
   | AnswerParagraph
   | { type: 'done'; outcome: 'answered' | 'insufficient_evidence' }
-  | { type: 'error' };
+  | { type: 'error'; code: string };
+
+const scopeUnavailableCode = 'scope_unavailable';
+export class DocumentScopeUnavailable extends Error {}
 
 const progressStages = ['resolving', 'retrieving', 'preparing'] as const;
 type ProgressStage = (typeof progressStages)[number];
@@ -108,7 +112,7 @@ function parseEvent(value: unknown): AnswerEvent | { type: 'progress'; stage: Pr
           'message' in value &&
           typeof value.message === 'string'
         ) {
-          return { type: 'error' };
+          return { type: 'error', code: value.code };
         }
     }
   }
@@ -116,14 +120,18 @@ function parseEvent(value: unknown): AnswerEvent | { type: 'progress'; stage: Pr
 }
 
 export async function* askDocuments({
-  question, history, signal, onProgress,
+  question, scope, history, signal, onProgress,
 }: {
   question: string;
+  scope: DocumentScope;
   history: readonly HistoryTurn[];
   signal: AbortSignal;
   onProgress?: (stage: ProgressStage) => void;
 }): AsyncGenerator<AnswerEvent> {
-  const { body, contextual } = conversationBody({ question }, history);
+  const input = scope.kind === 'selected'
+    ? { question, document_ids: scope.documents.map(({ document_id }) => document_id) }
+    : { question };
+  const { body, contextual } = conversationBody(input, history);
   const response = await fetch(`${documentsPath}/ask`, {
     method: 'POST',
     headers: {
@@ -136,6 +144,12 @@ export async function* askDocuments({
     throw new DocumentApiError('Could not start an answer. Try again.', 0);
   });
   if (!response.ok) {
+    if (response.status === 409) {
+      const conflict: unknown = await response.json().catch(() => undefined);
+      if (typeof conflict === 'object' && conflict !== null && 'code' in conflict && conflict.code === scopeUnavailableCode) {
+        throw new DocumentScopeUnavailable();
+      }
+    }
     throw new DocumentApiError('Could not start an answer. Try again.', response.status);
   }
   let nextStage = contextual ? 0 : 1;
@@ -150,6 +164,9 @@ export async function* askDocuments({
     }
     if (event.type === 'done' && (event.outcome === 'answered') !== hasParagraph) {
       throw new Error('The answer outcome did not match its paragraphs.');
+    }
+    if (event.type === 'error' && event.code === scopeUnavailableCode) {
+      throw new DocumentScopeUnavailable();
     }
     yield event;
     if (event.type !== 'paragraph') return;
