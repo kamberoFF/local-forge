@@ -9,6 +9,7 @@ import httpx
 import pytest
 from alembic import command
 from alembic.config import Config
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
@@ -17,9 +18,14 @@ import document_answers
 from document_chunking import chunk_document
 from document_index_schema import IndexContract, IndexJob, StoredChunk
 from document_models import ExtractedDocument, ExtractedPage, PdfMetadata
-from document_retrieval import DocumentRetrieval, RetrievalError
+from document_retrieval import (
+    DocumentRetrieval,
+    DocumentScopeUnavailable,
+    RetrievalError,
+)
 from document_schema import StoredDocument
 from document_settings import DatabaseSettings
+from document_store import DocumentStore
 from ingestion import get_document_store
 from main import app
 from ollama_embeddings import EMBEDDING_MODEL, OllamaEmbeddingSettings
@@ -181,8 +187,9 @@ def test_empty_index_skips_ollama(retrieval_database):
     assert asyncio.run(retrieval.search("What is in the collection?")) == ()
 
 
+@pytest.mark.parametrize("scoped", [False, True], ids=["all-indexed", "selected"])
 def test_follow_ups_and_retries_after_deletion_retrieve_fresh_evidence(
-    retrieval_database, monkeypatch
+    retrieval_database, monkeypatch, scoped
 ):
     source, _ = _save_source(
         retrieval_database,
@@ -248,17 +255,23 @@ def test_follow_ups_and_retries_after_deletion_retrieve_fresh_evidence(
             ]
             for index, question in enumerate(questions):
                 body = {"question": question, "history": history if index else []}
+                if scoped:
+                    body["document_ids"] = [str(source.document_id)]
                 reply = await client.post("/api/documents/ask", json=body)
-                assert reply.status_code == 200
                 events = [json.loads(line) for line in reply.iter_lines()]
                 if index < 2:
+                    assert reply.status_code == 200
                     answer, done = events
                     assert answer["text"] == "The renewal deadline is June 30."
                     assert answer["citations"][0]["document_id"] == str(
                         source.document_id
                     )
                     assert done["outcome"] == "answered"
+                elif scoped:
+                    assert reply.status_code == 409
+                    assert reply.json()["code"] == "scope_unavailable"
                 else:
+                    assert reply.status_code == 200
                     assert events == [
                         {"type": "done", "outcome": "insufficient_evidence"}
                     ]
@@ -377,6 +390,213 @@ def test_candidate_capture_includes_pool_hits_below_the_search_cutoff(
     assert lexical_only.chunk_id in ranks.fused[5:]
     assert tuple(chunk.chunk_id for chunk in chunks) == ranks.fused[:5]
     assert retrieval.search_embedded(question, vector, digest) == chunks
+
+
+def test_document_scope_is_applied_before_both_candidate_limits(retrieval_database):
+    source, (selected,) = _save_source(
+        retrieval_database, ("RX55 service schedule",), _vector(0.0, 1.0)
+    )
+    _, vector_matches = _save_source(
+        retrieval_database,
+        tuple(f"Calibrating the valve {number}" for number in range(20)),
+        _vector(1.0, 0.0),
+    )
+    _, lexical_matches = _save_source(
+        retrieval_database,
+        tuple(f"RX55 RX55 RX55 entry {number}" for number in range(20)),
+        _vector(-1.0, 0.0),
+    )
+    retrieval = _retrieval_without_ollama()
+    args = ("RX55", _vector(1.0, 0.0), EMBEDDING_SETTINGS.expected_digest)
+
+    unscoped, _ = retrieval.search_embedded_with_candidates(*args)
+    assert set(unscoped.vector) == {chunk.chunk_id for chunk in vector_matches}
+    assert set(unscoped.lexical) == {chunk.chunk_id for chunk in lexical_matches}
+
+    scoped, chunks = retrieval.search_embedded_with_candidates(
+        *args, document_ids=(source.document_id,)
+    )
+    assert scoped.vector == scoped.lexical == scoped.fused == (selected.chunk_id,)
+    assert [(chunk.document_id, chunk.chunk_id) for chunk in chunks] == [
+        (source.document_id, selected.chunk_id)
+    ]
+
+
+def test_scoped_follow_up_only_uses_selected_evidence_and_citations(
+    retrieval_database, monkeypatch
+):
+    source, (chunk,) = _save_source(
+        retrieval_database, ("RX55 is serviced every April.",), _vector(0.0, 1.0)
+    )
+    _save_source(
+        retrieval_database, ("RX55 RX55 is serviced every July.",), _vector(1.0, 0.0)
+    )
+    retrieval = _retrieval_with_vector(_vector(1.0, 0.0))
+    monkeypatch.setattr(document_answers, "get_document_retrieval", lambda: retrieval)
+    monkeypatch.setenv("OLLAMA_MODEL", "test-model")
+    history = [
+        {"role": "user", "content": "Which valve needs service?"},
+        {"role": "assistant", "content": "RX55 needs service."},
+    ]
+
+    def ollama(request):
+        payload = json.loads(request.content)
+        data = json.loads(payload["messages"][1]["content"])
+        if "history" in data:
+            assert data == {"question": "When?", "history": history}
+            result = {"query": "When is RX55 serviced?"}
+        else:
+            assert data["excerpts"] == [
+                {"source": "S1", "text": "RX55 is serviced every April."}
+            ]
+            result = {
+                "type": "paragraph",
+                "text": "RX55 is serviced every April.",
+                "sources": ["S1"],
+            }
+        return httpx.Response(
+            200, json={"done": True, "message": {"content": json.dumps(result)}}
+        )
+
+    transport = httpx.MockTransport(ollama)
+    for open_reply in (open_cited_reply, open_resolution_reply):
+        monkeypatch.setattr(
+            document_answers,
+            open_reply.__name__,
+            partial(open_reply, transport=transport),
+        )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/documents/ask",
+            headers={"X-Answer-Progress": "1"},
+            json={
+                "question": "When?",
+                "history": history,
+                "document_ids": [str(source.document_id)],
+            },
+        )
+
+    assert response.status_code == 200
+    events = [json.loads(line) for line in response.iter_lines()]
+    assert events[-1] == {"type": "done", "outcome": "answered"}
+    assert events[-2]["text"] == "RX55 is serviced every April."
+    (citation,) = events[-2]["citations"]
+    assert citation["document_id"] == str(source.document_id)
+    assert citation["chunk_id"] == str(chunk.chunk_id)
+
+
+@pytest.mark.parametrize("state", ["missing", "deleted", "rebuilding", "no-text"])
+def test_ineligible_document_blocks_the_entire_scope(
+    retrieval_database, monkeypatch, state
+):
+    ready, _ = _save_source(retrieval_database, ("RX55 holds 9 L.",), _vector(1.0, 0.0))
+    _save_source(retrieval_database, ("RX55 holds 10 L.",), _vector(1.0, 0.0))
+    unavailable_id = uuid4()
+    if state != "missing":
+        _save_source(
+            retrieval_database,
+            (" " if state == "no-text" else "RX55 holds 12 L.",),
+            _vector(1.0, 0.0),
+            document_id=unavailable_id,
+            job_status="pending" if state == "rebuilding" else "indexed",
+        )
+    if state == "deleted":
+        assert DocumentStore(DatabaseSettings()).delete(unavailable_id)
+
+    retrieval = _retrieval_with_vector(_vector(1.0, 0.0))
+    monkeypatch.setattr(document_answers, "get_document_retrieval", lambda: retrieval)
+    monkeypatch.setenv("OLLAMA_MODEL", "test-model")
+
+    def ollama(request):
+        paragraph = {"type": "paragraph", "text": "RX55 holds 9 L.", "sources": ["S1"]}
+        return httpx.Response(
+            200, json={"done": True, "message": {"content": json.dumps(paragraph)}}
+        )
+
+    monkeypatch.setattr(
+        document_answers,
+        "open_cited_reply",
+        partial(open_cited_reply, transport=httpx.MockTransport(ollama)),
+    )
+    body = {
+        "question": "How much does RX55 hold?",
+        "document_ids": [str(ready.document_id), str(unavailable_id)],
+    }
+    with TestClient(app) as client:
+        legacy = client.post("/api/documents/ask", json=body)
+        progress = client.post(
+            "/api/documents/ask", headers={"X-Answer-Progress": "1"}, json=body
+        )
+
+    assert legacy.status_code == 409
+    assert legacy.json() == {
+        "code": "scope_unavailable",
+        "detail": "One or more selected PDFs are unavailable.",
+    }
+    assert progress.status_code == 200
+    assert [json.loads(line) for line in progress.iter_lines()] == [
+        {"type": "progress", "stage": "retrieving"},
+        {
+            "type": "error",
+            "code": "scope_unavailable",
+            "message": "One or more selected PDFs are unavailable.",
+        },
+    ]
+
+
+def test_scoped_search_rechecks_availability_after_question_embedding(
+    retrieval_database,
+):
+    ready, _ = _save_source(retrieval_database, ("RX55 holds 9 L.",), _vector(1.0, 0.0))
+    removed, _ = _save_source(
+        retrieval_database, ("RX55 holds 10 L.",), _vector(1.0, 0.0)
+    )
+    store = DocumentStore(DatabaseSettings())
+    retrieval = _retrieval_with_vector(
+        _vector(1.0, 0.0), on_request=partial(store.delete, removed.document_id)
+    )
+
+    with pytest.raises(DocumentScopeUnavailable):
+        asyncio.run(
+            retrieval.search(
+                "How much does RX55 hold?",
+                document_ids=(ready.document_id, removed.document_id),
+            )
+        )
+
+
+def test_an_eligible_scope_can_have_insufficient_evidence(
+    retrieval_database, monkeypatch
+):
+    source, _ = _save_source(
+        retrieval_database, ("RX55 holds 9 L.",), _vector(1.0, 0.0)
+    )
+    retrieval = _retrieval_with_vector(_vector(1.0, 0.0))
+    monkeypatch.setattr(document_answers, "get_document_retrieval", lambda: retrieval)
+    monkeypatch.setenv("OLLAMA_MODEL", "test-model")
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, json={"done": True, "message": {"content": '{"type":"abstain"}'}}
+        )
+    )
+    monkeypatch.setattr(
+        document_answers,
+        "open_cited_reply",
+        partial(open_cited_reply, transport=transport),
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/documents/ask",
+            json={
+                "question": "What is its warranty?",
+                "document_ids": [str(source.document_id)],
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"type": "done", "outcome": "insufficient_evidence"}
 
 
 def test_only_published_chunks_reach_either_branch(retrieval_database):

@@ -44,7 +44,9 @@ class _Retrieval:
         self.questions: list[str] = []
         self.offline = False
 
-    async def search(self, question: str) -> tuple[RetrievedChunk, ...]:
+    async def search(
+        self, question: str, *, document_ids: tuple[UUID, ...] | None = None
+    ) -> tuple[RetrievedChunk, ...]:
         self.questions.append(question)
         if self.offline:
             raise RetrievalError()
@@ -139,18 +141,50 @@ def test_ask_rejects_a_streamed_body_beyond_eight_kibibytes():
     assert response.status_code == 413
 
 
-def test_ask_can_accept_an_exact_limit_question_and_body(retrieval: _Retrieval):
+@pytest.mark.parametrize(
+    "scope",
+    [{}, {"document_ids": [str(UUID(int=i)) for i in range(1, 21)]}],
+    ids=["all-indexed-documents", "twenty-selected-documents"],
+)
+def test_ask_can_accept_an_exact_limit_question_and_body(retrieval: _Retrieval, scope):
     retrieval.chunks = ()
     question = "é" * 384
-    body = json.dumps({"question": f"\t{question} "}).encode()
+    body = json.dumps({"question": f"\t{question} ", **scope}).encode()
 
     with TestClient(app) as client:
         response = client.post("/api/documents/ask", content=body.ljust(8192, b" "))
 
+    assert response.status_code == 200
     assert retrieval.questions == [question]
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["content-type"] == "application/x-ndjson"
     assert response.json() == {"type": "done", "outcome": "insufficient_evidence"}
+
+
+@pytest.mark.parametrize(
+    "document_ids",
+    [
+        None,
+        [],
+        ["invalid-uuid"],
+        [str(UUID(int=10)), UUID(int=10).hex.upper()],
+        [str(UUID(int=i)) for i in range(1, 22)],
+        str(UUID(int=1)),
+    ],
+    ids=["null", "empty", "malformed", "duplicate", "too-many", "not-a-list"],
+)
+def test_ask_rejects_invalid_document_selection(document_ids):
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/documents/ask",
+            json={
+                "question": "What is the storage limit?",
+                "document_ids": document_ids,
+            },
+        )
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Invalid question."}
 
 
 def test_ask_returns_a_safe_error_when_retrieval_fails(retrieval: _Retrieval):
@@ -825,7 +859,9 @@ def test_ask_disconnect_closes_ollama_during_question_embedding(monkeypatch):
             settings,
             transport=httpx.MockTransport(respond),
         )
-        monkeypatch.setattr(retrieval, "_has_published_chunks", lambda: True)
+        monkeypatch.setattr(
+            retrieval, "_has_published_chunks", lambda _document_ids: True
+        )
         monkeypatch.setattr(
             document_answers, "get_document_retrieval", lambda: retrieval
         )

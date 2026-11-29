@@ -1,13 +1,16 @@
 import asyncio
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import cache
 from uuid import UUID
 
 import httpx
 from pydantic import ValidationError
-from sqlalchemy import Text, bindparam, create_engine, select, text
+from sqlalchemy import Text, Uuid, bindparam, create_engine, select, text
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.sql.elements import BindParameter, TextClause
 
 from document_index_schema import PUBLISHED_CHUNKS, IndexContract, StoredChunk, Vector
 from document_schema import StoredDocument
@@ -24,11 +27,28 @@ _CANDIDATE_LIMIT = 20
 _RESULT_LIMIT = 5
 _RRF_K = 60
 _HAS_PUBLISHED_CHUNKS = text(f"SELECT EXISTS (SELECT 1 {PUBLISHED_CHUNKS})")
+_DOCUMENT_IDS_PARAMETER = bindparam("document_ids", type_=ARRAY(Uuid()))
+_SCOPE_IS_AVAILABLE = text(
+    f"""
+    SELECT NOT EXISTS (
+        SELECT 1
+        FROM unnest(:document_ids) AS selected(document_id)
+        WHERE NOT EXISTS (
+            SELECT 1
+            {PUBLISHED_CHUNKS}
+              AND chunk.document_id = selected.document_id
+        )
+    )
+    """
+).bindparams(_DOCUMENT_IDS_PARAMETER)
+_SCOPED_PUBLISHED_CHUNKS = (
+    PUBLISHED_CHUNKS + " AND chunk.document_id = ANY(:document_ids)"
+)
 # Keep the inner ordering to just the cosine operator so PostgreSQL can use HNSW.
 _VECTOR_SQL = f"""
     SELECT chunk_id FROM (
         SELECT chunk.chunk_id, chunk.embedding <=> :embedding AS distance
-        {PUBLISHED_CHUNKS}
+        {{published_chunks}}
         ORDER BY distance
         LIMIT {_CANDIDATE_LIMIT}
     ) AS nearest
@@ -43,7 +63,7 @@ _LEXICAL_SQL = f"""
         FROM unnest(tsvector_to_array(to_tsvector('simple', :question))) AS lexemes(term)
     )
     SELECT chunk.chunk_id
-    {PUBLISHED_CHUNKS}
+    {{published_chunks}}
       AND (SELECT terms FROM search) IS NOT NULL
       AND to_tsvector('simple', chunk.chunk_text) @@ (SELECT terms FROM search)
     ORDER BY ts_rank(to_tsvector('simple', chunk.chunk_text), (SELECT terms FROM search)) DESC,
@@ -52,14 +72,24 @@ _LEXICAL_SQL = f"""
 """
 _EMBEDDING_PARAMETER = bindparam("embedding", type_=Vector(EMBEDDING_DIMENSIONS))
 _QUESTION_PARAMETER = bindparam("question", type_=Text())
-_VECTOR_CANDIDATES = text(_VECTOR_SQL).bindparams(_EMBEDDING_PARAMETER)
-_LEXICAL_CANDIDATES = text(_LEXICAL_SQL).bindparams(_QUESTION_PARAMETER)
-_EXPLAIN_VECTOR = text("EXPLAIN (ANALYZE, BUFFERS) " + _VECTOR_SQL).bindparams(
-    _EMBEDDING_PARAMETER
-)
-_EXPLAIN_LEXICAL = text("EXPLAIN (ANALYZE, BUFFERS) " + _LEXICAL_SQL).bindparams(
-    _QUESTION_PARAMETER
-)
+
+
+@cache
+def _candidate_queries(
+    *, scoped: bool, explain: bool = False
+) -> tuple[TextClause, TextClause]:
+    published_chunks = _SCOPED_PUBLISHED_CHUNKS if scoped else PUBLISHED_CHUNKS
+    prefix = "EXPLAIN (ANALYZE, BUFFERS) " if explain else ""
+
+    def query(sql: str, parameter: BindParameter) -> TextClause:
+        statement = text(prefix + sql.format(published_chunks=published_chunks))
+        if scoped:
+            return statement.bindparams(parameter, _DOCUMENT_IDS_PARAMETER)
+        return statement.bindparams(parameter)
+
+    return query(_VECTOR_SQL, _EMBEDDING_PARAMETER), query(
+        _LEXICAL_SQL, _QUESTION_PARAMETER
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +115,20 @@ class RetrievalError(Exception):
         super().__init__("Document retrieval is unavailable.")
 
 
-def _prepare_search(session: Session, embedding_digest: str) -> None:
+class DocumentScopeUnavailable(Exception):
+    """A selected PDF has no published chunks in the search snapshot."""
+
+
+def _check_scope(session: Session, document_ids: tuple[UUID, ...]) -> None:
+    if not session.scalar(_SCOPE_IS_AVAILABLE, {"document_ids": document_ids}):
+        raise DocumentScopeUnavailable
+
+
+def _prepare_search(
+    session: Session, embedding_digest: str, document_ids: tuple[UUID, ...] | None
+) -> None:
+    if document_ids is not None:
+        _check_scope(session, document_ids)
     contract = session.execute(
         select(IndexContract.embedding_model, IndexContract.embedding_digest)
     ).one_or_none()
@@ -142,40 +185,60 @@ class DocumentRetrieval:
         self._embedding_settings = embedding_settings
         self._transport = transport
 
-    async def search(self, question: str) -> tuple[RetrievedChunk, ...]:
+    async def search(
+        self, question: str, *, document_ids: tuple[UUID, ...] | None = None
+    ) -> tuple[RetrievedChunk, ...]:
         try:
-            if not await asyncio.to_thread(self._has_published_chunks):
+            if not await asyncio.to_thread(self._has_published_chunks, document_ids):
                 return ()
             settings = self._embedding_settings or OllamaEmbeddingSettings()
             async with OllamaEmbeddings(settings, transport=self._transport) as ollama:
                 embedding = await ollama.embed_question(question)
             return await asyncio.to_thread(
-                self.search_embedded, question, embedding, settings.expected_digest
+                self.search_embedded,
+                question,
+                embedding,
+                settings.expected_digest,
+                document_ids=document_ids,
             )
         except SQLAlchemyError, EmbeddingError, ValidationError:
             raise RetrievalError() from None
 
     def search_embedded(
-        self, question: str, embedding: tuple[float, ...], embedding_digest: str
+        self,
+        question: str,
+        embedding: tuple[float, ...],
+        embedding_digest: str,
+        *,
+        document_ids: tuple[UUID, ...] | None = None,
     ) -> tuple[RetrievedChunk, ...]:
         """Run the database phase with a vector from the pinned question model."""
         _, chunks = self.search_embedded_with_candidates(
-            question, embedding, embedding_digest
+            question, embedding, embedding_digest, document_ids=document_ids
         )
         return chunks
 
     def search_embedded_with_candidates(
-        self, question: str, embedding: tuple[float, ...], embedding_digest: str
+        self,
+        question: str,
+        embedding: tuple[float, ...],
+        embedding_digest: str,
+        *,
+        document_ids: tuple[UUID, ...] | None = None,
     ) -> tuple[CandidateRanks, tuple[RetrievedChunk, ...]]:
         """Capture both candidate orders and the production results in one snapshot."""
+        vector_query, lexical_query = _candidate_queries(
+            scoped=document_ids is not None
+        )
+        scope = {} if document_ids is None else {"document_ids": document_ids}
         try:
             with self._sessions.begin() as session:
-                _prepare_search(session, embedding_digest)
+                _prepare_search(session, embedding_digest, document_ids)
                 vector_ids = tuple(
-                    session.scalars(_VECTOR_CANDIDATES, {"embedding": embedding})
+                    session.scalars(vector_query, {"embedding": embedding, **scope})
                 )
                 lexical_ids = tuple(
-                    session.scalars(_LEXICAL_CANDIDATES, {"question": question})
+                    session.scalars(lexical_query, {"question": question, **scope})
                 )
                 scores: dict[UUID, float] = defaultdict(float)
                 for branch in (vector_ids, lexical_ids):
@@ -188,23 +251,35 @@ class DocumentRetrieval:
             raise RetrievalError() from None
 
     def explain_candidates(
-        self, question: str, embedding: tuple[float, ...], embedding_digest: str
+        self,
+        question: str,
+        embedding: tuple[float, ...],
+        embedding_digest: str,
+        *,
+        document_ids: tuple[UUID, ...] | None = None,
     ) -> dict[str, list[str]]:
         """Capture the production candidate plans for a verification fixture."""
+        vector_query, lexical_query = _candidate_queries(
+            scoped=document_ids is not None, explain=True
+        )
+        scope = {} if document_ids is None else {"document_ids": document_ids}
         try:
             with self._sessions.begin() as session:
-                _prepare_search(session, embedding_digest)
+                _prepare_search(session, embedding_digest, document_ids)
                 return {
                     "vector": list(
-                        session.scalars(_EXPLAIN_VECTOR, {"embedding": embedding})
+                        session.scalars(vector_query, {"embedding": embedding, **scope})
                     ),
                     "lexical": list(
-                        session.scalars(_EXPLAIN_LEXICAL, {"question": question})
+                        session.scalars(lexical_query, {"question": question, **scope})
                     ),
                 }
         except SQLAlchemyError:
             raise RetrievalError() from None
 
-    def _has_published_chunks(self) -> bool:
+    def _has_published_chunks(self, document_ids: tuple[UUID, ...] | None) -> bool:
         with self._sessions.begin() as session:
+            if document_ids is not None:
+                _check_scope(session, document_ids)
+                return True
             return session.execute(_HAS_PUBLISHED_CHUNKS).scalar_one()
