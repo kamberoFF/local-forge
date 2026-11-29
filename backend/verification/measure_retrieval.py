@@ -75,13 +75,16 @@ def unload(provider: httpx.Client, names: tuple[str, ...]) -> None:
     raise AssertionError("Cold trial still has resident models")
 
 
-def fetch_answer(api: httpx.Client, question: str) -> tuple[list[dict], dict]:
+def fetch_answer(
+    api: httpx.Client, question: str, *, document_ids: list[str] | None = None
+) -> tuple[list[dict], dict]:
+    request: dict[str, str | list[str]] = {"question": question}
+    if document_ids is not None:
+        request["document_ids"] = document_ids
     events = []
     first = None
     start = monotonic()
-    with api.stream(
-        "POST", "/api/documents/ask", json={"question": question}
-    ) as response:
+    with api.stream("POST", "/api/documents/ask", json=request) as response:
         response.raise_for_status()
         assert response.headers["content-type"].startswith("application/x-ndjson")
         assert response.headers["cache-control"] == "no-store"
