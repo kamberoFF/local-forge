@@ -1,3 +1,6 @@
+import { sameScope } from '../documents/document-scope';
+import type { DocumentScope } from '../documents/document-scope';
+import { turnScope } from './history';
 import type { ChatTurn } from './history';
 
 const maxHistoryTurns = 2;
@@ -18,10 +21,11 @@ function historyText(text: string) {
   return decoder.decode(bytes.subarray(0, maxMessageBytes), { stream: true }).trimEnd();
 }
 
-export function recentHistory(preceding: readonly ChatTurn[]) {
+export function recentHistory(preceding: readonly ChatTurn[], scope?: DocumentScope) {
   const history: HistoryTurn[] = [];
   for (let index = preceding.length - 1; index >= 0 && history.length < maxHistoryTurns; index--) {
     const turn = preceding[index];
+    if (scope && !sameScope(scope, turnScope(turn))) break;
     if (turn.outcome !== 'answered') continue;
     const question = historyText(turn.question);
     const answer = historyText(turn.paragraphs.map(({ text }) => text).join('\n\n'));
@@ -35,7 +39,10 @@ export function recentHistory(preceding: readonly ChatTurn[]) {
   return history;
 }
 
-export function conversationBody(input: { question: string } | { prompt: string }, history: readonly HistoryTurn[]) {
+export function conversationBody(
+  input: { question: string; document_ids?: readonly string[] } | { prompt: string },
+  history: readonly HistoryTurn[],
+) {
   for (let start = 0; start < history.length; start++) {
     const body = JSON.stringify({ ...input, history: history.slice(start).flat() });
     if (encoder.encode(body).length <= maxBodyBytes) return { body, contextual: true };

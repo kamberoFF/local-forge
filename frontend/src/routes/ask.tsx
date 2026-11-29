@@ -4,9 +4,13 @@ import { createEffect, createMemo, createSignal, createUniqueId, For, Match, onS
 
 import { useChat } from '../features/chat/chat-context';
 import { generationMessages, outcomeMessages } from '../features/chat/chat-feedback';
+import { turnScope } from '../features/chat/history';
 import type { ChatTurn, Conversation } from '../features/chat/history';
 import { buttonClass } from '../features/chat/WorkspaceShell';
+import DocumentScopePicker from '../features/documents/DocumentScopePicker';
 import SourcePreview from '../features/documents/SourcePreview';
+import { scopeFilenames, scopeLabel } from '../features/documents/document-scope';
+import type { DocumentScope } from '../features/documents/document-scope';
 import { getLibraryReadiness, parseDocumentPage, parsePageRange } from '../features/documents/api';
 import type { DocumentPageReference, LibraryReadiness, PageRange } from '../features/documents/api';
 import { paths } from '../router';
@@ -33,6 +37,7 @@ function useReadiness() {
   async function check() {
     const { signal } = controller;
     if (checking() || signal.aborted) return;
+    clearTimeout(timer);
     setChecking(true);
     try {
       const status = await getLibraryReadiness(signal);
@@ -148,13 +153,14 @@ function Turn(props: {
   turn: ChatTurn;
   canRetry: boolean;
   focusComposer: () => void;
+  refreshScope: (trigger: HTMLButtonElement) => void;
   openSource: (source: CitationSource, trigger: HTMLAnchorElement) => void;
 }) {
   const chat = useChat();
   const outcome = () => props.turn.outcome === 'pending' && chat.active()?.id !== props.turn.attemptId
     ? 'interrupted'
     : props.turn.outcome;
-  const retryable = () => ['stopped', 'failed', 'interrupted', 'unavailable'].includes(outcome());
+  const retryable = () => ['stopped', 'failed', 'interrupted', 'unavailable', 'scope_unavailable'].includes(outcome());
   const outcomeMessage = () => {
     const value = outcome();
     return value === 'pending' ? '' : outcomeMessages[value];
@@ -174,6 +180,11 @@ function Turn(props: {
       <h2 id={`question-${props.turn.id}`} class="ml-auto w-fit max-w-full rounded-2xl bg-slate-200 px-4 py-3 font-medium wrap-break-word whitespace-pre-wrap">
         {props.turn.question}
       </h2>
+      <Show when={chat.mode() === 'pdfs'}>
+        <p class="ml-auto max-w-full text-right text-xs text-slate-700 wrap-break-word">
+          PDF scope · {scopeFilenames(turnScope(props.turn)) || scopeLabel(turnScope(props.turn))}
+        </p>
+      </Show>
       <Show when={props.turn.paragraphs.length}>
         <section aria-label="Answer" class="space-y-3 rounded-2xl border border-slate-200 bg-white px-4 py-3">
           <For each={props.turn.paragraphs} keyed={false}>
@@ -238,14 +249,21 @@ function Turn(props: {
           {outcomeMessage()}
         </p>
       </Show>
-      <Show when={retryable()}>
-        <button type="button" class={buttonClass} disabled={!props.canRetry} onClick={() => {
-          chat.retry(props.turn);
-          props.focusComposer();
-        }}>
-          Retry
-        </button>
-      </Show>
+      <div class="flex flex-wrap gap-2 empty:hidden">
+        <Show when={outcome() === 'scope_unavailable'}>
+          <button type="button" class={buttonClass} aria-haspopup="dialog" onClick={(event) => props.refreshScope(event.currentTarget)}>
+            Refresh library and choose PDFs
+          </button>
+        </Show>
+        <Show when={retryable()}>
+          <button type="button" class={buttonClass} disabled={!props.canRetry} onClick={() => {
+            chat.retry(props.turn);
+            props.focusComposer();
+          }}>
+            Retry
+          </button>
+        </Show>
+      </div>
     </article>
   );
 }
@@ -318,6 +336,15 @@ export default function Ask() {
   const navigate = useNavigate();
   const readiness = useReadiness();
   const [questionError, setQuestionError] = createSignal('');
+  const [scopePicker, setScopePicker] = createSignal<{
+    trigger: HTMLButtonElement;
+    chatId: string | undefined;
+    scope: DocumentScope;
+  }>();
+  const activeScopePicker = createMemo(() => {
+    const picker = scopePicker();
+    if (picker && picker.chatId === chat.selectedId() && chat.mode() === 'pdfs') return picker;
+  });
   const [openCitation, setOpenCitation] = createSignal<{
     source: CitationSource;
     trigger: HTMLAnchorElement;
@@ -333,6 +360,10 @@ export default function Ask() {
   let questionField: HTMLTextAreaElement | undefined;
   let transcript: HTMLDivElement | undefined;
   let followTranscript = true;
+
+  function openScopePicker(trigger: HTMLButtonElement) {
+    setScopePicker({ trigger, chatId: chat.selectedId(), scope: chat.composerScope() });
+  }
 
   createEffect(
     () => {
@@ -374,6 +405,7 @@ export default function Ask() {
     () => {
       if (questionField) questionField.value = '';
       setOpenCitation(undefined);
+      setScopePicker(undefined);
     },
   );
 
@@ -439,6 +471,10 @@ export default function Ask() {
                   turn={turn()}
                   canRetry={canSend()}
                   focusComposer={() => questionField?.focus()}
+                  refreshScope={(trigger) => {
+                    void readiness.check();
+                    openScopePicker(trigger);
+                  }}
                   openSource={(source, trigger) => setOpenCitation({ source, trigger, chatId: chat.selectedId() })}
                 />
               )}
@@ -457,6 +493,23 @@ export default function Ask() {
                   <option value="general">General chat</option>
                 </select>
               </label>
+            </Show>
+            <Show when={chat.mode() === 'pdfs'}>
+              <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                <button
+                  type="button"
+                  class={buttonClass}
+                  aria-haspopup="dialog"
+                  aria-label={`PDF scope, ${scopeLabel(chat.composerScope())}`}
+                  disabled={chat.loading()}
+                  onClick={(event) => openScopePicker(event.currentTarget)}
+                >
+                  PDF scope · {scopeLabel(chat.composerScope())}
+                </button>
+                <Show when={scopeFilenames(chat.composerScope())}>
+                  {(filenames) => <span class="min-w-0 max-w-full truncate text-xs text-slate-700" title={filenames()}>{filenames()}</span>}
+                </Show>
+              </div>
             </Show>
             <div class="flex items-end gap-2">
               <div class="min-w-0 flex-1">
@@ -492,6 +545,17 @@ export default function Ask() {
           </div>
         </form>
       </div>
+      <Show when={activeScopePicker()} keyed>
+        {(picker) => (
+          <DocumentScopePicker scope={picker.scope} close={(scope) => {
+            if (activeScopePicker() !== picker) return;
+            if (scope) chat.setScope(scope);
+            setScopePicker(undefined);
+            if (picker.trigger.isConnected) picker.trigger.focus();
+            else questionField?.focus();
+          }} />
+        )}
+      </Show>
       <Show when={activeCitation()} keyed>
         {(current) => (
           <CitationPreview
