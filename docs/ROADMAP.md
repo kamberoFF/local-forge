@@ -13,6 +13,7 @@
 - Document deletion. Documents removes a confirmed upload from the collection and future answers. The extraction worker removes the original from MinIO and retries interrupted cleanup. See the [verified milestone and baseline](document-deletion-verification.md).
 - Citation highlighting. Numbered citations open the saved passage and an annotated original PDF page. Direct links preserve the mark on reload. See the [browser verification and timings](citation-highlighting-verification.md).
 - Document workspace redesign. Upload recovery and search readiness travel across screens. The browser restores chat history, resolves follow-ups against fresh passages, and opens highlighted PDF sources on desktop and mobile. See the [workspace verification and timings](document-workspace-verification.md).
+- Ask PDFs document scope. Readers can choose the ready PDFs that support an answer. The composer and saved turns show their scope, and stale selections prompt recovery. See the [browser checks and paired retrieval baseline](document-scope-verification.md).
 
 ## Document deletion
 
