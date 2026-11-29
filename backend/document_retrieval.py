@@ -75,7 +75,7 @@ _QUESTION_PARAMETER = bindparam("question", type_=Text())
 
 
 @cache
-def _candidate_queries(
+def _candidate_statements(
     *, scoped: bool, explain: bool = False
 ) -> tuple[TextClause, TextClause]:
     published_chunks = _SCOPED_PUBLISHED_CHUNKS if scoped else PUBLISHED_CHUNKS
@@ -89,6 +89,26 @@ def _candidate_queries(
 
     return query(_VECTOR_SQL, _EMBEDDING_PARAMETER), query(
         _LEXICAL_SQL, _QUESTION_PARAMETER
+    )
+
+
+type _CandidateQuery = tuple[TextClause, dict[str, object]]
+
+
+def _candidate_queries(
+    question: str,
+    embedding: tuple[float, ...],
+    document_ids: tuple[UUID, ...] | None,
+    *,
+    explain: bool = False,
+) -> tuple[_CandidateQuery, _CandidateQuery]:
+    vector, lexical = _candidate_statements(
+        scoped=document_ids is not None, explain=explain
+    )
+    scope = {} if document_ids is None else {"document_ids": document_ids}
+    return (vector, {"embedding": embedding, **scope}), (
+        lexical,
+        {"question": question, **scope},
     )
 
 
@@ -228,18 +248,13 @@ class DocumentRetrieval:
     ) -> tuple[CandidateRanks, tuple[RetrievedChunk, ...]]:
         """Capture both candidate orders and the production results in one snapshot."""
         vector_query, lexical_query = _candidate_queries(
-            scoped=document_ids is not None
+            question, embedding, document_ids
         )
-        scope = {} if document_ids is None else {"document_ids": document_ids}
         try:
             with self._sessions.begin() as session:
                 _prepare_search(session, embedding_digest, document_ids)
-                vector_ids = tuple(
-                    session.scalars(vector_query, {"embedding": embedding, **scope})
-                )
-                lexical_ids = tuple(
-                    session.scalars(lexical_query, {"question": question, **scope})
-                )
+                vector_ids = tuple(session.scalars(*vector_query))
+                lexical_ids = tuple(session.scalars(*lexical_query))
                 scores: dict[UUID, float] = defaultdict(float)
                 for branch in (vector_ids, lexical_ids):
                     for rank, chunk_id in enumerate(branch, 1):
@@ -260,19 +275,14 @@ class DocumentRetrieval:
     ) -> dict[str, list[str]]:
         """Capture the production candidate plans for a verification fixture."""
         vector_query, lexical_query = _candidate_queries(
-            scoped=document_ids is not None, explain=True
+            question, embedding, document_ids, explain=True
         )
-        scope = {} if document_ids is None else {"document_ids": document_ids}
         try:
             with self._sessions.begin() as session:
                 _prepare_search(session, embedding_digest, document_ids)
                 return {
-                    "vector": list(
-                        session.scalars(vector_query, {"embedding": embedding, **scope})
-                    ),
-                    "lexical": list(
-                        session.scalars(lexical_query, {"question": question, **scope})
-                    ),
+                    "vector": list(session.scalars(*vector_query)),
+                    "lexical": list(session.scalars(*lexical_query)),
                 }
         except SQLAlchemyError:
             raise RetrievalError() from None

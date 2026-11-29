@@ -253,6 +253,89 @@ test('preserves a selected turn and its partial answer when the scope becomes un
   expect(saved.getByText(/PDF scope/)).toHaveTextContent(readyPdf.filename);
 });
 
+test('submits and retries saved selections when no PDFs remain ready', async () => {
+  if (!isDocumentId(documentId)) throw new Error('Expected a valid PDF fixture ID');
+  const scope = {
+    kind: 'selected', documents: [{ document_id: documentId, filename: readyPdf.filename }],
+  } satisfies DocumentScope;
+  const storage = await openHistory();
+  await storage.create({
+    id: 'stale-scope-chat', title: 'Stale scope', mode: 'pdfs', updatedAt: 1,
+    turns: [
+      { id: 'all-turn', attemptId: 'all-turn', question: 'All PDFs question', paragraphs: [], outcome: 'failed' },
+      { id: 'selected-turn', attemptId: 'selected-turn', question: 'Earlier selected question', scope, paragraphs: [], outcome: 'failed' },
+    ],
+  });
+  storage.close();
+  const fetchDocument = stubApi(
+    (path) => path === '/api/documents'
+      ? Response.json({ items: [], next_cursor: null })
+      : Response.json({ code: 'scope_unavailable' }, { status: 409 }),
+    () => Response.json({ status: 'empty' }),
+  );
+
+  const view = renderApp();
+  await view.findByText('Upload a PDF to ask questions.');
+  const unscoped = within(await view.findByRole('article', { name: 'All PDFs question' }));
+  expect(unscoped.getByRole('button', { name: 'Retry' })).toBeDisabled();
+  await view.findByRole('button', { name: 'PDF scope, 1 selected PDF' });
+  await ask(view, 'New selected question');
+  const submitted = within(await view.findByRole('article', { name: 'New selected question' }));
+  expect(await submitted.findByRole('alert')).toHaveTextContent('Your selected PDFs are unavailable.');
+  expect(submitted.getByText(/PDF scope/)).toHaveTextContent(readyPdf.filename);
+
+  await chooseAllPdfs(view);
+  expect(view.getByRole('button', { name: 'Ask PDFs' })).toBeDisabled();
+  const scoped = within(view.getByRole('article', { name: 'Earlier selected question' }));
+  const retry = scoped.getByRole('button', { name: 'Retry' });
+  expect(retry).toBeEnabled();
+  fireEvent.click(retry);
+  await waitFor(() => expect(scoped.getByRole('alert')).toHaveTextContent('Your selected PDFs are unavailable.'));
+  expect(fetchDocument.mock.calls.filter(([path]) => path === '/api/documents/ask').map(([, init]) => init.body)).toEqual([
+    JSON.stringify({ question: 'New selected question', document_ids: [documentId] }),
+    JSON.stringify({ question: 'Earlier selected question', document_ids: [documentId] }),
+  ]);
+});
+
+test.each([
+  { filename: 'Shared.pdf', label: 'Shared.pdf' },
+  { filename: null, label: 'Uploaded PDF' },
+])('distinguishes ready PDFs labeled $label and saves the chosen identity', async ({ filename, label }) => {
+  const duplicates = [{ ...readyPdf, filename }, { ...otherPdf, filename }];
+  const fetchDocument = stubApi((path) => {
+    if (path === '/api/documents') return Response.json({ items: [duplicates[0]], next_cursor: 'older' });
+    if (path === '/api/documents?cursor=older') return Response.json({ items: [duplicates[1]], next_cursor: null });
+    return Response.json({}, { status: 503 });
+  });
+  const view = renderApp();
+  const dialog = await openScope(view);
+  fireEvent.click(await dialog.findByRole('button', { name: 'Load more PDFs' }));
+  await waitFor(() => expect(dialog.getAllByRole('checkbox')).toHaveLength(2));
+  const firstLabel = label + ' (' + readyPdf.document_id + ')';
+  const secondLabel = label + ' (' + otherPdf.document_id + ')';
+  const first = dialog.getByRole('checkbox', { name: firstLabel });
+  const second = dialog.getByRole('checkbox', { name: secondLabel });
+  expect(dialog.getByText(firstLabel)).toBeVisible();
+  expect(dialog.getByText(secondLabel)).toBeVisible();
+  fireEvent.click(second);
+  await waitFor(() => expect(second).toBeChecked());
+  expect(first).not.toBeChecked();
+  fireEvent.click(dialog.getByRole('button', { name: 'Use selected PDFs' }));
+  await waitFor(() => expect(view.queryByRole('dialog', { name: 'Choose PDFs to ask' })).toBeNull());
+  expect(view.getByText(secondLabel)).toBeVisible();
+
+  await ask(view, 'Question about the second copy');
+  await view.findByRole('alert');
+  expect(fetchDocument).toHaveBeenCalledWith('/api/documents/ask', expect.objectContaining({
+    body: JSON.stringify({ question: 'Question about the second copy', document_ids: [otherPdf.document_id] }),
+  }));
+  view.unmount();
+  const restored = renderApp();
+  const saved = within(await restored.findByRole('article', { name: 'Question about the second copy' }));
+  expect(saved.getByText(/PDF scope/)).toHaveTextContent(secondLabel);
+  expect(restored.getByText(secondLabel)).toBeVisible();
+});
+
 test.each(['scope_unavailable', 'another_error'])('recognizes the conflict code %s', async (code) => {
   stubApi((path) => path === '/api/documents'
     ? Response.json({ items: [readyPdf], next_cursor: null })

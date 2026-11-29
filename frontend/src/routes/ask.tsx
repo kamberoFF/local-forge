@@ -354,8 +354,9 @@ export default function Ask() {
     const citation = openCitation();
     return citation?.chatId === chat.selectedId() ? citation : undefined;
   });
-  const canSend = () => !chat.loading() && !chat.active() &&
-    (chat.mode() === 'general' || readiness.current() === 'ready');
+  const canAsk = (scope: DocumentScope) => !chat.loading() && !chat.active() &&
+    (chat.mode() === 'general' || scope.kind === 'selected' || readiness.current() === 'ready');
+  const canSend = () => canAsk(chat.composerScope());
   const selectedAttempt = () => chat.active()?.chatId === chat.selectedId() && !!chat.active();
   let questionField: HTMLTextAreaElement | undefined;
   let transcript: HTMLDivElement | undefined;
@@ -469,7 +470,7 @@ export default function Ask() {
               {(turn) => (
                 <Turn
                   turn={turn()}
-                  canRetry={canSend()}
+                  canRetry={canAsk(turnScope(turn()))}
                   focusComposer={() => questionField?.focus()}
                   refreshScope={(trigger) => {
                     void readiness.check();
@@ -507,7 +508,7 @@ export default function Ask() {
                   PDF scope · {scopeLabel(chat.composerScope())}
                 </button>
                 <Show when={scopeFilenames(chat.composerScope())}>
-                  {(filenames) => <span class="min-w-0 max-w-full truncate text-xs text-slate-700" title={filenames()}>{filenames()}</span>}
+                  {(filenames) => <span class="line-clamp-2 min-w-0 max-w-full text-xs text-slate-700 wrap-break-word" title={filenames()}>{filenames()}</span>}
                 </Show>
               </div>
             </Show>
