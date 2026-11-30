@@ -91,10 +91,14 @@ function createWorkspace() {
     return persist((storage) => storage.change(id, update));
   }
 
-  function select(id: string | undefined) {
-    if (id !== selectedId()) setScope(undefined);
+  function changeSelection(id: string | undefined) {
     setSelectedId(id);
     void persist((storage) => storage.select(id));
+  }
+
+  function select(id: string | undefined) {
+    if (id !== selectedId()) setScope(undefined);
+    changeSelection(id);
   }
 
   function saveDraft(text: string, id = editorId()) {
@@ -107,18 +111,14 @@ function createWorkspace() {
     });
   }
 
-  function newChat(mode: ChatMode = 'pdfs') {
+  function openMode(mode: ChatMode, recentId?: string) {
     setScope(undefined);
     setDraftMode(mode);
-    select(undefined);
+    changeSelection(recentId);
   }
 
-  function openMode(requested: ChatMode) {
-    if (mode() === requested) return;
-    const recent = chats().filter((chat) => chat.mode === requested)
-      .toSorted((left, right) => right.updatedAt - left.updatedAt)[0];
-    if (recent) select(recent.id);
-    else newChat(requested);
+  function newChat(mode: ChatMode = 'pdfs') {
+    openMode(mode);
   }
 
   async function rename(id: string, title: string) {
