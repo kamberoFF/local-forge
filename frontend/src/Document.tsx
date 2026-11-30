@@ -1,5 +1,6 @@
 import type { ParentProps } from 'solid-js';
 import { HydrationScript } from '@solidjs/web';
+import { initializeTheme } from './theme';
 
 // The document shell (the index.html replacement), picked up by the
 // src/Document.* convention; it must render the full <html> and ships no
@@ -8,14 +9,15 @@ import { HydrationScript } from '@solidjs/web';
 // back to the plugin's built-in shell.
 export default function Document(props: ParentProps) {
   return (
-    <html lang="en">
+    <html lang="en" data-theme="system">
       <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
         <title>Local Forge</title>
+        <script>{initializeTheme}</script>
         <HydrationScript />
       </head>
-      <body class="text-center font-sans">{props.children}</body>
+      <body class="font-sans">{props.children}</body>
     </html>
   );
 }

@@ -1,1 +1,53 @@
 @import 'tailwindcss';
+
+@theme static {
+  --color-canvas: light-dark(#faf8f4, #211f1c);
+  --color-panel: light-dark(#fffdfa, #26231f);
+  --color-sidebar: light-dark(#f1ede6, #1b1917);
+  --color-subtle: light-dark(#f5f0e9, #2d2924);
+  --color-selected: light-dark(#f3e3d8, #3e2c24);
+  --color-ink: light-dark(#2a2520, #f3ede5);
+  --color-muted: light-dark(#665c53, #c1b2a3);
+  --color-soft: light-dark(#74685c, #a99b8d);
+  --color-line: light-dark(#ded5c9, #413a33);
+  --color-control: light-dark(#9b8e81, #847768);
+  --color-accent: light-dark(#8a432e, #ecaa8c);
+  --color-accent-hover: light-dark(#713322, #f6bea4);
+  --color-on-accent: light-dark(#fffaf5, #291914);
+  --color-success: light-dark(#3a6047, #a9d2ad);
+  --color-success-soft: light-dark(#e6efe4, #2b3e30);
+  --color-warning: light-dark(#6e511f, #f0cb86);
+  --color-warning-soft: light-dark(#f7edda, #3d3221);
+  --color-danger: light-dark(#852f2c, #ffb5aa);
+  --color-danger-soft: light-dark(#f8e6e1, #482c29);
+  --color-highlight: light-dark(#f6dea5, #624b28);
+  --color-code: light-dark(#302923, #171513);
+  --color-code-ink: #f3ede5;
+  --color-scrim: light-dark(rgb(25 17 12 / 44%), rgb(9 7 5 / 62%));
+}
+
+@layer base {
+  :root {
+    color-scheme: light dark;
+    background: var(--color-canvas);
+    color: var(--color-ink);
+    accent-color: var(--color-accent);
+  }
+
+  :root[data-theme='light'] {
+    color-scheme: light;
+  }
+
+  :root[data-theme='dark'] {
+    color-scheme: dark;
+  }
+
+  :where(button, select, summary):enabled {
+    cursor: pointer;
+  }
+
+  :where(a, button, input, select, summary, textarea):focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 3px;
+  }
+}

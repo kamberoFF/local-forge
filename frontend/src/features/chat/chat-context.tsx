@@ -100,6 +100,14 @@ function createWorkspace() {
     select(undefined);
   }
 
+  function openMode(requested: ChatMode) {
+    if (mode() === requested) return;
+    const recent = chats().filter((chat) => chat.mode === requested)
+      .toSorted((left, right) => right.updatedAt - left.updatedAt)[0];
+    if (recent) select(recent.id);
+    else newChat(requested);
+  }
+
   async function rename(id: string, title: string) {
     const update = (chat: Conversation) => ({ ...chat, title });
     if (!await persist((storage) => storage.change(id, update))) return false;
@@ -127,12 +135,12 @@ function createWorkspace() {
   async function remove(id: string) {
     if (active()?.chatId === id) stop();
     if (!await persist((storage) => storage.remove(id))) return false;
-    setChats((items) => items.filter((chat) => chat.id !== id));
     if (selectedId() === id) {
       setScope(undefined);
-      setDraftMode('pdfs');
+      setDraftMode(mode());
       setSelectedId(undefined);
     }
+    setChats((items) => items.filter((chat) => chat.id !== id));
     return true;
   }
 
@@ -261,7 +269,7 @@ function createWorkspace() {
 
   return {
     chats, selected, selectedId, loading, storageError, active, stage, generation,
-    mode, setDraftMode, composerScope, setScope, newChat, select, rename, remove, submit, stop, retry,
+    mode, openMode, setDraftMode, composerScope, setScope, newChat, select, rename, remove, submit, stop, retry,
   };
 }
 
