@@ -12,7 +12,7 @@ import { askModeHref, modeFromSearch } from './chat-navigation';
 
 export const buttonClass = 'min-h-9 rounded-lg border border-control bg-panel px-3 py-1.5 text-sm font-medium text-ink hover:bg-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:opacity-50 pointer-coarse:min-h-11';
 
-const navLinkClass = 'flex min-h-10 items-center justify-center gap-2 rounded-lg px-2 py-1.5 text-center text-sm font-medium text-ink hover:bg-subtle aria-[current=page]:bg-selected aria-[current=page]:text-accent pointer-coarse:min-h-11 md:justify-start md:text-left';
+const navLinkClass = 'flex min-h-10 items-center justify-center gap-2 rounded-lg px-1 py-1.5 text-center text-sm font-medium whitespace-nowrap text-ink hover:bg-subtle aria-[current=page]:bg-selected aria-[current=page]:text-accent pointer-coarse:min-h-11 md:justify-start md:px-2 md:text-left';
 
 function ThemeSelector() {
   const [theme, setTheme] = createSignal(readTheme());
@@ -79,17 +79,26 @@ export default function WorkspaceShell(props: ParentProps) {
   const currentMode = () => chat.loading() ? requestedMode() ?? chat.mode() : chat.mode();
 
   createEffect(
-    () => chat.loading() ? undefined : { requested: requestedMode(), actual: chat.mode() },
+    () => {
+      if (chat.loading()) return;
+      const requested = requestedMode();
+      const actual = chat.mode();
+      const recentId = requested && requested !== actual
+        ? chat.chats().filter((item) => item.mode === requested)
+          .toSorted((left, right) => right.updatedAt - left.updatedAt)[0]?.id
+        : undefined;
+      return { requested, actual, recentId, search: location.search, hash: location.hash };
+    },
     (route, previous) => {
       if (!route?.requested || route.requested === route.actual) return;
       if (route.requested !== previous?.requested) {
-        chat.openMode(route.requested);
+        chat.openMode(route.requested, route.recentId);
         return;
       }
       // History and composer actions can change modes within the current route.
-      const search = new URLSearchParams(location.search);
+      const search = new URLSearchParams(route.search);
       search.set('mode', route.actual);
-      void navigate(`${paths.ask()}?${search}${location.hash}`, { replace: true, scroll: false });
+      void navigate(`${paths.ask()}?${search}${route.hash}`, { replace: true, scroll: false });
     },
   );
 
@@ -149,20 +158,20 @@ export default function WorkspaceShell(props: ParentProps) {
         <aside class="flex min-h-0 shrink-0 flex-col gap-4 border-b border-line bg-sidebar p-2 md:w-47 md:border-r md:border-b-0 md:p-3">
           <nav aria-label="Workspace" class="grid grid-cols-3 gap-1 md:flex md:flex-col">
             <a class={navLinkClass} href={paths()} aria-current={location.pathname === paths() ? 'page' : undefined}>
-              <svg aria-hidden="true" class="hidden size-4 shrink-0 min-[380px]:block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <svg aria-hidden="true" class="hidden size-4 shrink-0 min-[480px]:block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="8" y="3" width="12" height="15" rx="2" />
                 <path d="M16 21H6a2 2 0 0 1-2-2V8" />
               </svg>
               Documents
             </a>
             <a class={navLinkClass} href={askModeHref('pdfs')} aria-current={inChat() && currentMode() === 'pdfs' ? 'page' : undefined}>
-              <svg aria-hidden="true" class="hidden size-4 shrink-0 min-[380px]:block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <svg aria-hidden="true" class="hidden size-4 shrink-0 min-[480px]:block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M6 18l-3 3V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2Z" />
               </svg>
               Ask PDFs
             </a>
             <a class={navLinkClass} href={askModeHref('general')} aria-current={inChat() && currentMode() === 'general' ? 'page' : undefined}>
-              <svg aria-hidden="true" class="hidden size-4 shrink-0 min-[380px]:block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <svg aria-hidden="true" class="hidden size-4 shrink-0 min-[480px]:block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M5 15l-3 3V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2ZM7 18v1a2 2 0 0 0 2 2h7l4 2V11a2 2 0 0 0-2-2" />
               </svg>
               General chat

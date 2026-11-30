@@ -12,12 +12,12 @@ export const route = {
 
 export default function NotFound() {
   return (
-    <main class="px-4 py-12">
+    <main class="min-h-full bg-canvas px-4 py-12 text-ink sm:px-8">
       <Title>Page not found | Local Forge</Title>
       <h1 class="my-4 text-4xl font-bold">Page not found</h1>
       <p class="my-4">
         <a
-          class="font-semibold text-sky-700 underline decoration-sky-400 decoration-2 underline-offset-4 transition-colors hover:text-sky-900 focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-600"
+          class="font-semibold text-accent underline decoration-2 underline-offset-4 hover:text-accent-hover"
           href={paths()}
         >
           Back to documents
