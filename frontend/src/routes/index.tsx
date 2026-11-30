@@ -3,12 +3,9 @@ import DocumentUpload from '../features/documents/DocumentUpload';
 
 export default function Home() {
   return (
-    <main class="min-h-full bg-slate-50 px-4 py-10 text-slate-900 sm:py-16">
+    <main class="min-h-full bg-canvas px-3 py-5 text-ink sm:px-6 sm:py-7 lg:px-8 lg:py-8">
       <Title>Documents | Local Forge</Title>
-      <div class="mx-auto max-w-2xl">
-        <h1 class="text-4xl font-bold tracking-tight">Documents</h1>
-        <DocumentUpload />
-      </div>
+      <DocumentUpload />
     </main>
   );
 }

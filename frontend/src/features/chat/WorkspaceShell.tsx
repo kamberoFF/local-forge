@@ -4,7 +4,8 @@ import type { ParentProps } from 'solid-js';
 
 import { paths } from '../../router';
 import { parseTheme, readTheme, saveTheme } from '../../theme';
-import UploadStatus from '../documents/UploadStatus';
+import Activity from '../documents/Activity';
+import UploadDialog from '../documents/UploadDialog';
 import { useChat } from './chat-context';
 import { generationMessages, outcomeMessages } from './chat-feedback';
 import { askModeHref, modeFromSearch } from './chat-navigation';
@@ -134,12 +135,12 @@ export default function WorkspaceShell(props: ParentProps) {
           Local Forge
         </a>
         <div class="flex flex-wrap items-center gap-2 sm:gap-3">
+          <Activity />
           <button type="button" class={`${buttonClass} md:hidden`} aria-haspopup="dialog"
             onClick={() => drawer?.showModal()}>Chats</button>
           <ThemeSelector />
         </div>
       </header>
-      <div class="max-h-[25dvh] shrink-0 overflow-auto"><UploadStatus /></div>
       <p role="status" class="sr-only">{backgroundUpdate()}</p>
       <Show when={chat.storageError()}>
         <p role="alert" class="shrink-0 border-b border-line bg-warning-soft px-4 py-2 text-sm text-warning">{chat.storageError()}</p>
@@ -185,6 +186,7 @@ export default function WorkspaceShell(props: ParentProps) {
         <button type="button" class={`${buttonClass} self-end`} autofocus onClick={() => drawer?.close()}>Close chats</button>
         <HistoryPanel open={openChat} />
       </dialog>
+      <UploadDialog />
     </div>
   );
 }

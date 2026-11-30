@@ -8,17 +8,14 @@ import {
 
 import {
   DocumentApiError,
-  getStatus,
   getUploadLimits,
   getUploadStatus,
   isUploadId,
   uploadPdf,
 } from './api';
-import type { DocumentStatus, DocumentSummary, UploadId, UploadLimits, UploadProgress } from './api';
-import { isPreparing } from './search-readiness';
+import type { DocumentSummary, UploadId, UploadLimits, UploadProgress } from './api';
 
 const STORAGE_KEY = 'local-forge.pending-upload';
-const POLL_INTERVAL_MS = 1500;
 const BYTES_PER_MIB = 1024 * 1024;
 
 type SavedUpload = {
@@ -29,7 +26,7 @@ type SavedUpload = {
 
 type TransferProgress = { loaded: number; total: number | null };
 
-type UploadPhase =
+export type UploadPhase =
   | { kind: 'idle' }
   | { kind: 'sending'; attempt: SavedUpload; progress: TransferProgress }
   | { kind: 'confirming'; attempt: SavedUpload }
@@ -43,14 +40,12 @@ type UploadContextValue = {
   selection: () => File | undefined;
   limits: () => UploadLimits | undefined;
   limitsError: () => boolean;
-  acceptedReadiness: () => DocumentStatus | undefined;
-  readinessError: () => boolean;
-  readinessUnavailable: () => boolean;
+  attemptsObserved: () => number | undefined;
+  checkedAt: () => Date | undefined;
   busy: () => boolean;
   selectFile: (file: File | undefined) => void;
   start: (file?: File) => boolean;
   checkStatus: () => void;
-  checkReadiness: () => void;
   ensureLimits: () => void;
   retryLimits: () => void;
   dismiss: () => void;
@@ -142,16 +137,12 @@ export function UploadProvider(props: { children: JSX.Element }) {
   const [selection, setSelection] = createSignal<File>();
   const [limits, setLimits] = createSignal<UploadLimits>();
   const [limitsError, setLimitsError] = createSignal(false);
-  const [acceptedReadiness, setAcceptedReadiness] = createSignal<DocumentStatus>();
-  const [readinessError, setReadinessError] = createSignal(false);
-  const [readinessUnavailable, setReadinessUnavailable] = createSignal(false);
+  const [attemptsObserved, setAttemptsObserved] = createSignal<number>();
+  const [checkedAt, setCheckedAt] = createSignal<Date>();
 
   let uploadController: AbortController | undefined;
   let statusController: AbortController | undefined;
   let limitsController: AbortController | undefined;
-  let monitorController: AbortController | undefined;
-  let monitorTimer: ReturnType<typeof setTimeout> | undefined;
-  let monitorDocumentId: string | undefined;
   let savedUpload: SavedUpload | undefined;
 
   const busy = () => {
@@ -182,49 +173,6 @@ export function UploadProvider(props: { children: JSX.Element }) {
     if (!limitsController && limits() === undefined) loadLimits();
   }
 
-  function stopMonitoring() {
-    monitorController?.abort();
-    monitorController = undefined;
-    clearTimeout(monitorTimer);
-    monitorTimer = undefined;
-    monitorDocumentId = undefined;
-  }
-
-  async function pollReadiness(documentId: string) {
-    if (monitorDocumentId !== documentId) return;
-    const controller = new AbortController();
-    monitorController = controller;
-    try {
-      const next = await getStatus(documentId, controller.signal);
-      if (controller.signal.aborted || monitorDocumentId !== documentId) return;
-      setAcceptedReadiness(next);
-      setReadinessError(false);
-      setReadinessUnavailable(false);
-      if (!isPreparing(next)) {
-        stopMonitoring();
-        return;
-      }
-    } catch (error) {
-      if (controller.signal.aborted || monitorDocumentId !== documentId) return;
-      if (error instanceof DocumentApiError && error.status === 404) {
-        setReadinessUnavailable(true);
-        stopMonitoring();
-        return;
-      }
-      setReadinessError(true);
-    }
-    monitorTimer = setTimeout(
-      () => void pollReadiness(documentId),
-      POLL_INTERVAL_MS,
-    );
-  }
-
-  function startMonitoring(documentId: string) {
-    stopMonitoring();
-    monitorDocumentId = documentId;
-    void pollReadiness(documentId);
-  }
-
   function clearSavedUpload() {
     savedUpload = undefined;
     persistSavedUpload(undefined);
@@ -235,11 +183,7 @@ export function UploadProvider(props: { children: JSX.Element }) {
     filename: string | null,
   ) {
     clearSavedUpload();
-    setAcceptedReadiness(undefined);
-    setReadinessError(false);
-    setReadinessUnavailable(false);
     setPhase({ kind: 'accepted', documentId, filename });
-    startMonitoring(documentId);
   }
 
   function rejectUpload(
@@ -322,7 +266,8 @@ export function UploadProvider(props: { children: JSX.Element }) {
     }
 
     const attempt = { uploadId, filename: file.name, byteSize: file.size };
-    stopMonitoring();
+    setAttemptsObserved((previous) => saved ? (previous ?? 0) + 1 : 1);
+    if (!saved) setCheckedAt(undefined);
     savedUpload = attempt;
     persistSavedUpload(attempt);
     setSelection(undefined);
@@ -372,6 +317,7 @@ export function UploadProvider(props: { children: JSX.Element }) {
       (result) => {
         if (controller.signal.aborted) return;
         statusController = undefined;
+        setCheckedAt(new Date());
         if (result.status === 'accepted') {
           acceptUpload(result.document_id, attempt.filename);
         } else if (result.status === 'pending') {
@@ -388,22 +334,12 @@ export function UploadProvider(props: { children: JSX.Element }) {
     );
   }
 
-  function checkReadiness() {
-    const current = phase();
-    if (current.kind !== 'accepted') return;
-    setReadinessError(false);
-    setReadinessUnavailable(false);
-    startMonitoring(current.documentId);
-  }
-
   function dismiss() {
     if (busy()) return;
     clearSavedUpload();
     setSelection(undefined);
-    stopMonitoring();
-    setAcceptedReadiness(undefined);
-    setReadinessError(false);
-    setReadinessUnavailable(false);
+    setAttemptsObserved(undefined);
+    setCheckedAt(undefined);
     setPhase({ kind: 'idle' });
   }
 
@@ -425,7 +361,6 @@ export function UploadProvider(props: { children: JSX.Element }) {
       uploadController?.abort();
       statusController?.abort();
       limitsController?.abort();
-      stopMonitoring();
     };
   });
 
@@ -436,14 +371,12 @@ export function UploadProvider(props: { children: JSX.Element }) {
         selection,
         limits,
         limitsError,
-        acceptedReadiness,
-        readinessError,
-        readinessUnavailable,
+        attemptsObserved,
+        checkedAt,
         busy,
         selectFile,
         start,
         checkStatus,
-        checkReadiness,
         ensureLimits,
         retryLimits: loadLimits,
         dismiss,

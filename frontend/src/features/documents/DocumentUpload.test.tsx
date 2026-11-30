@@ -1,34 +1,48 @@
 import { captureArtifact, expectNoDiagnostics } from '@solidjs/diagnostics';
 import { createRouter } from '@solidjs/router';
 import { cleanup, fireEvent, render, waitFor, within } from '@solidjs/testing-library';
-import { afterEach, expect, test, vi } from 'vitest';
+import { IDBFactory } from 'fake-indexeddb';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
+import { ChatProvider, useChat } from '../chat/chat-context';
+import Activity from './Activity';
+import { DocumentWorkspaceProvider } from './document-workspace';
 import DocumentUpload from './DocumentUpload';
-import UploadStatus from './UploadStatus';
+import UploadDialog from './UploadDialog';
 import { UploadProvider } from './upload-context';
+
+function AskRoute() {
+  const chat = useChat();
+  return <><h1>Ask PDFs</h1><output aria-label="PDF scope">{JSON.stringify(chat.composerScope())}</output></>;
+}
 
 function renderDocuments() {
   const Router = createRouter({
     routes: [
       { path: '/', component: DocumentUpload },
-      { path: '/ask', component: () => <h1>Ask PDFs</h1> },
+      { path: '/ask', component: AskRoute },
     ],
     scrollRestoration: false,
   });
-  return render(() => (
+  const view = render(() => (
     <UploadProvider>
-      <Router>
-        {(props) => (
-          <>
-            <a href="/" noscroll="">Home</a>
-            <a href="/ask" noscroll="">Ask PDFs</a>
-            <UploadStatus />
-            {props.children}
-          </>
-        )}
-      </Router>
+      <ChatProvider>
+        <Router>
+          {(props) => (
+            <DocumentWorkspaceProvider>
+              <a href="/" noscroll="">Home</a>
+              <a href="/ask" noscroll="">Ask PDFs</a>
+              <Activity />
+              <UploadDialog />
+              {props.children}
+            </DocumentWorkspaceProvider>
+          )}
+        </Router>
+      </ChatProvider>
     </UploadProvider>
   ));
+  enableDialog(view);
+  return view;
 }
 
 const id = '452f9921-9ca2-4faf-b803-ae31c8b81f18';
@@ -46,6 +60,7 @@ const failedDocument = {
   failure_token: failureToken,
   failure_notification_confirmed: true,
 };
+const interruptedDocument = { ...failedDocument, error_code: 'processing_interrupted' };
 
 function stubDocuments(
   request: (path: string, init: RequestInit) => Response | Promise<Response>,
@@ -125,20 +140,35 @@ function stubUploads() {
   return FakeXhr;
 }
 
+function stubClipboard() {
+  const writeText = vi.fn(async () => {});
+  vi.stubGlobal('navigator', new Proxy(navigator, {
+    get: (target, key) => key === 'clipboard' ? { writeText } : Reflect.get(target, key, target),
+  }));
+  return writeText;
+}
+
+beforeEach(() => {
+  vi.stubGlobal('indexedDB', new IDBFactory());
+  vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+});
+
 afterEach(() => {
   cleanup();
   sessionStorage.clear();
   window.history.replaceState(null, '', '/');
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
-function enableDialog(view: ReturnType<typeof renderDocuments>) {
-  const dialog = view.container.querySelector('dialog');
-  if (dialog && typeof dialog.showModal !== 'function') {
-    Object.defineProperties(dialog, {
-      showModal: { value: () => { dialog.open = true; } },
-      close: { value: () => { dialog.open = false; } },
-    });
+function enableDialog(view: { container: HTMLElement }) {
+  for (const dialog of view.container.querySelectorAll('dialog')) {
+    if (typeof dialog.showModal !== 'function') {
+      Object.defineProperties(dialog, {
+        showModal: { value: () => { dialog.open = true; } },
+        close: { value: () => { dialog.open = false; } },
+      });
+    }
   }
 }
 
@@ -179,11 +209,28 @@ test('removes an accepted upload and follows original cleanup through completion
     .toBeInTheDocument();
 });
 
+async function openUpload(view: ReturnType<typeof renderDocuments>) {
+  fireEvent.click(view.getByRole('button', { name: 'Upload PDF' }));
+  return view.findByRole('form', { name: 'Upload a PDF' });
+}
+
 async function beginUpload(view: ReturnType<typeof renderDocuments>, file: File) {
-  const form = view.getByRole('form', { name: 'Upload a PDF' });
+  const form = await openUpload(view);
   await waitFor(() => expect(within(form).getByRole('button', { name: 'Upload PDF' })).toBeEnabled());
   fireEvent.change(view.getByLabelText('PDF file'), { target: { files: [file] } });
   fireEvent.submit(form);
+}
+
+async function openActivity(view: ReturnType<typeof renderDocuments>, item: string) {
+  fireEvent.click(view.getByRole('button', { name: 'Activity' }));
+  const activity = await view.findByRole('dialog', { name: 'Activity' });
+  fireEvent.click(await within(activity).findByRole('button', { name: new RegExp(item) }));
+  return activity;
+}
+
+async function retryUpload(activity: HTMLElement, file: File) {
+  fireEvent.change(within(activity).getByLabelText('Choose the same PDF to retry'), { target: { files: [file] } });
+  fireEvent.click(await within(activity).findByRole('button', { name: 'Retry upload' }));
 }
 
 function sentUploadId(xhr: FakeXhr | undefined) {
@@ -201,21 +248,24 @@ test('keeps upload progress and confirmation in the shell when navigating to Ask
     : Response.json({ items: [], next_cursor: null }));
   const view = renderDocuments();
   await beginUpload(view, new File(['%PDF-sample'], 'sample.pdf'));
-  const shell = await view.findByRole('region', { name: 'Upload status' });
+  let shell = await view.findByRole('region', { name: 'Upload status' });
   expect(within(shell).getByRole('progressbar')).not.toHaveAttribute('value');
   requests[0]?.progress(5, null);
   expect(await within(shell).findByText(/5 bytes sent/)).toBeVisible();
+  fireEvent.click(within(view.getByRole('dialog', { name: 'Activity' })).getByRole('button', { name: 'Close' }));
   fireEvent.click(view.getByRole('link', { name: 'Ask PDFs' }));
   expect(await view.findByRole('heading', { name: 'Ask PDFs' })).toBeVisible();
+  const activity = await openActivity(view, 'sample.pdf');
+  shell = await within(activity).findByRole('region', { name: 'Upload status' });
   requests[0]?.progress(15, 30);
   await waitFor(() => expect(within(shell).getByRole('progressbar')).toHaveAttribute('value', '15'));
   expect(within(shell).getByText(/15 bytes of 30 bytes/)).toBeVisible();
   expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
   requests[0]?.transferComplete();
-  expect(await within(shell).findByText('Waiting for confirmation')).toBeVisible();
+  expect(await within(activity).findByText('Waiting for confirmation')).toBeVisible();
   expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
   requests[0]?.respond(202, { ...document, status: 'processing' });
-  expect(await within(shell).findByRole('link', { name: 'sample.pdf' })).toHaveAttribute('href', `/?document=${id}`);
+  expect(await within(shell).findByRole('link', { name: 'View document' })).toHaveAttribute('href', `/?document=${id}`);
   expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
   expect(sessionStorage.length).toBe(0);
 });
@@ -234,28 +284,29 @@ test('keeps an unconfirmed upload ID after reload, a failed read, and an absent 
   await beginUpload(firstView, file);
   const uploadId = sentUploadId(requests[0]);
   requests[0]?.fail();
-  expect(await firstView.findByText('Unconfirmed')).toBeVisible();
+  expect(await firstView.findByText('Upload unconfirmed')).toBeVisible();
   firstView.unmount();
 
   const view = renderDocuments();
-  expect(await view.findByText('Unconfirmed')).toBeVisible();
+  const activity = await openActivity(view, 'sample.pdf');
+  expect(await within(activity).findByText('Upload unconfirmed')).toBeVisible();
   fireEvent.click(view.getByRole('button', { name: 'Check status' }));
   expect(await view.findByText(/Could not check upload status/)).toBeVisible();
   fireEvent.click(view.getByRole('button', { name: 'Check status' }));
   expect(await view.findByText(/server has no record/)).toBeVisible();
   expect(fetchDocument.mock.calls.filter(([path]) => path === `${collectionPath}/uploads/${uploadId}`)).toHaveLength(2);
 
-  await beginUpload(view, file);
+  await retryUpload(activity, file);
   expect(sentUploadId(requests[1])).toBe(uploadId);
   requests[1]?.respond(409);
   expect(await view.findByText('Retry rejected')).toBeVisible();
   expect(view.getByRole('button', { name: 'Check status' })).toBeVisible();
   expect(sessionStorage.length).toBe(1);
-  await beginUpload(view, file);
+  await retryUpload(activity, file);
   expect(sentUploadId(requests[2])).toBe(uploadId);
   requests[2]?.respond(413);
   expect(await view.findByRole('alert')).toHaveTextContent('exceeds the server’s upload size limit');
-  expect(view.queryByText('Unconfirmed')).toBeNull();
+  expect(view.queryByText('Upload unconfirmed')).toBeNull();
   expect(sessionStorage.length).toBe(0);
 });
 
@@ -267,7 +318,7 @@ test('finds the accepted document after the upload response is lost and the page
   const uploadId = sentUploadId(requests[0]);
   requests[0]?.transferComplete();
   requests[0]?.respond(202, { document_id: 'invalid' });
-  expect(await firstView.findByText('Unconfirmed')).toBeVisible();
+  expect(await firstView.findByText('Upload unconfirmed')).toBeVisible();
   firstView.unmount();
 
   const fetchDocument = stubDocuments((path) => {
@@ -278,12 +329,84 @@ test('finds the accepted document after the upload response is lost and the page
     return Response.json({ items: [], next_cursor: null });
   });
   const view = renderDocuments();
+  const activity = await openActivity(view, 'sample.pdf');
   fireEvent.click(await view.findByRole('button', { name: 'Check status' }));
-  expect(await view.findByRole('link', { name: 'sample.pdf' }))
+  expect(await within(activity).findByRole('link', { name: 'View document' }))
     .toHaveAttribute('href', `/?document=${id}`);
   expect(fetchDocument).toHaveBeenCalledWith(statusPath, expect.anything());
   expect(requests).toHaveLength(1);
   expect(sessionStorage.length).toBe(0);
+});
+
+test('checks and retries a failed index from Activity without claiming readiness early', async () => {
+  window.history.replaceState(null, '', '/ask');
+  const failedIndex = {
+    ...document, status: 'completed', page_count: 2,
+    index: { status: 'failed', attempts: 3, failure_token: failureToken },
+  };
+  const pending = { ...failedIndex, index: { status: 'pending', attempts: 0 } };
+  const ready = { ...failedIndex, index: { status: 'ready', attempts: 1 } };
+  let current: typeof failedIndex | typeof pending = failedIndex;
+  let available = false;
+  const retryResponse = Promise.withResolvers<Response>();
+  const fetchDocument = stubDocuments((path) => {
+    if (path.endsWith('/retry-index')) return retryResponse.promise;
+    if (path === statusPath) {
+      return available ? Response.json(current) : new Response(null, { status: 503 });
+    }
+    return Response.json({ items: [current], next_cursor: null });
+  });
+  const clipboard = stubClipboard();
+
+  const view = renderDocuments();
+  const activity = await openActivity(view, 'sample.pdf');
+  const record = within(activity);
+  expect(await record.findByText('Could not check document readiness.')).toBeVisible();
+  expect(record.queryByRole('button', { name: 'Retry indexing' })).toBeNull();
+  available = true;
+  fireEvent.click(record.getByRole('button', { name: 'Check status' }));
+  const retry = await record.findByRole('button', { name: 'Retry indexing' });
+  expect(record.getByText('Search preparation')).toBeVisible();
+  expect(record.getByText('Last checked here')).toBeVisible();
+  fireEvent.click(record.getByRole('button', { name: 'Copy diagnostic details' }));
+  expect(await record.findByText('Diagnostic details copied.')).toBeVisible();
+  expect(clipboard).toHaveBeenCalledWith(expect.stringContaining('Attempts: 3'));
+  expect(clipboard).toHaveBeenCalledWith(expect.not.stringContaining(failureToken));
+
+  fireEvent.click(retry);
+  fireEvent.click(retry);
+  expect(record.getByText('Indexing failed')).toBeVisible();
+  expect(record.queryByText('Ready to ask')).toBeNull();
+  expect(fetchDocument.mock.calls.filter(([path]) => path.endsWith('/retry-index'))).toHaveLength(1);
+  current = pending;
+  retryResponse.resolve(Response.json(pending, { status: 202 }));
+  expect(await record.findByText('Queued for indexing')).toBeVisible();
+  expect(record.queryByText('Ready to ask')).toBeNull();
+  current = ready;
+  expect(await record.findByText('Ready to ask', {}, { timeout: 3000 })).toBeVisible();
+  expect(record.getByRole('link', { name: 'View document' })).toHaveAttribute('href', `/?document=${id}`);
+  fireEvent.click(record.getByRole('button', { name: 'All activity' }));
+  expect(await record.findByRole('button', { name: /sample\.pdf.*Ready to ask/ })).toBeVisible();
+});
+
+test('opens an unlocked replacement from Activity and copies the public extraction error', async () => {
+  window.history.replaceState(null, '', '/ask');
+  stubDocuments((path) => Response.json(path === statusPath
+    ? failedDocument : { items: [failedDocument], next_cursor: null }));
+  const clipboard = stubClipboard();
+  const view = renderDocuments();
+  const activity = within(await openActivity(view, 'sample.pdf'));
+  const replacement = await activity.findByRole('button', { name: 'Upload unlocked PDF' });
+  expect(activity.getByText('The PDF requires a password.')).toBeVisible();
+  expect(activity.queryByRole('button', { name: 'Replay extraction' })).toBeNull();
+  fireEvent.click(activity.getByRole('button', { name: 'Copy diagnostic details' }));
+  expect(await activity.findByText('Diagnostic details copied.')).toBeVisible();
+  expect(clipboard).toHaveBeenCalledWith(expect.stringContaining('Extraction error: password_required'));
+  expect(clipboard).toHaveBeenCalledWith(expect.not.stringContaining(failureToken));
+  fireEvent.click(replacement);
+  const upload = await view.findByRole('dialog', { name: 'Upload unlocked PDF' });
+  expect(within(upload).getByLabelText('PDF file')).toBeVisible();
+  expect(view.queryByRole('dialog', { name: 'Activity' })).toBeNull();
 });
 
 test('confirms the filename as text and keeps the upload available after a failed delete', async () => {
@@ -424,12 +547,13 @@ test('shows configured PDF limits and rejects an oversized file before uploading
     { max_upload_bytes: 8, max_pages: 500 },
   );
   const view = renderDocuments();
+  const form = await openUpload(view);
   expect(await view.findByText('Maximum 8 bytes and 500 pages per PDF.')).toBeVisible();
 
   const input = view.getByLabelText('PDF file');
   const file = new File(['123456789'], 'large.pdf', { type: 'application/pdf' });
   fireEvent.change(input, { target: { files: [file] } });
-  fireEvent.submit(view.getByRole('form', { name: 'Upload a PDF' }));
+  fireEvent.submit(form);
 
   expect(await view.findByRole('alert')).toHaveTextContent('Choose a PDF of 8 bytes or less.');
   expect(fetchDocument.mock.calls.some(([, init]) => init.method === 'POST')).toBe(false);
@@ -445,7 +569,7 @@ test('waits for configured upload limits and offers a retry when the read fails'
       : Response.json(defaultLimits);
   }));
   const view = renderDocuments();
-  const form = view.getByRole('form', { name: 'Upload a PDF' });
+  const form = await openUpload(view);
   const submit = within(form).getByRole('button', { name: 'Upload PDF' });
   expect(submit).toBeDisabled();
   fireEvent.change(view.getByLabelText('PDF file'), {
@@ -487,7 +611,7 @@ test('uploads a PDF, follows its persisted status, and preserves the link', asyn
       uploaded = true;
       requests[0]?.respond(202, { ...document, status: 'pending' });
       const shell = await view.findByRole('region', { name: 'Upload status' });
-      fireEvent.click(await within(shell).findByRole('link', { name: 'sample.pdf' }));
+      fireEvent.click(await within(shell).findByRole('link', { name: 'View document' }));
 
       const status = await view.findByRole('region', { name: 'Processing status' });
       expect(await within(status).findByText('Extracting text')).toBeInTheDocument();
@@ -497,14 +621,21 @@ test('uploads a PDF, follows its persisted status, and preserves the link', asyn
       const collection = view.getByRole('region', { name: 'Saved documents' });
       expect(await within(collection).findByRole('link', { name: 'sample.pdf' }))
         .toBeInTheDocument();
-      const labels = ['Queued for indexing', 'Queued for indexing · Waiting to retry', 'Preparing for search', 'Ready for questions'];
+      const labels = ['Queued for indexing', 'Queued for indexing · Waiting to retry', 'Preparing for search', 'Ready to ask'];
       for (const [step, label] of labels.entries()) {
         current = statuses[step + 1];
         expect(await within(status).findByText(label, {}, { timeout: 3000 })).toBeInTheDocument();
         expect(await within(collection).findByText(label)).toBeInTheDocument();
       }
       expect(within(status).getByText('2 pages extracted')).toBeInTheDocument();
-      expect(within(status).getByRole('link', { name: 'Open Ask' })).toHaveAttribute('href', '/ask');
+      const ask = within(status).getByRole('button', { name: 'Ask about this PDF' });
+      await waitFor(() => expect(ask).toBeEnabled());
+      fireEvent.click(ask);
+      expect(await view.findByRole('heading', { name: 'Ask PDFs' })).toBeVisible();
+      expect(window.location.search).toBe('?mode=pdfs');
+      expect(JSON.parse(view.getByRole('status', { name: 'PDF scope' }).textContent ?? '')).toEqual({
+        kind: 'selected', documents: [{ document_id: id, filename: 'sample.pdf' }],
+      });
     },
     { scenario: 'document-upload' },
   );
@@ -526,7 +657,7 @@ test('refreshes a saved row through indexing without making individual status re
   const view = renderDocuments();
   const collection = await view.findByRole('region', { name: 'Saved documents' });
   expect(await within(collection).findByText('Preparing for search')).toBeInTheDocument();
-  expect(await within(collection).findByText('Ready for questions', {}, { timeout: 3000 })).toBeInTheDocument();
+  expect(await within(collection).findByText('Ready to ask', {}, { timeout: 3000 })).toBeInTheDocument();
   expect(fetchDocument.mock.calls.some(([path]) => path === statusPath)).toBe(false);
 });
 
@@ -553,7 +684,7 @@ test.each(['library', 'document'])('labels stale %s readiness and lets the user 
   if (source === 'document') expect(view.getByText('Last known readiness is stale.')).toBeInTheDocument();
   available = true;
   fireEvent.click(retry);
-  expect(await within(library).findByText('Ready for questions')).toBeInTheDocument();
+  expect(await within(library).findByText('Ready to ask')).toBeInTheDocument();
 });
 
 test('marks a saved row stale when its first detail read fails', async () => {
@@ -565,7 +696,8 @@ test('marks a saved row stale when its first detail read fails', async () => {
     ? Response.json({}, { status: 503 })
     : Response.json({ items: [ready], next_cursor: null }));
   const view = renderDocuments();
-  expect(await view.findByText('Ready for questions · Stale')).toBeInTheDocument();
+  const library = view.getByRole('region', { name: 'Saved documents' });
+  expect(await within(library).findByText('Ready to ask · Stale')).toBeInTheDocument();
   expect(view.getByRole('button', { name: 'Retry document readiness' })).toBeInTheDocument();
 });
 
@@ -674,10 +806,10 @@ test('checks notification status, prevents duplicate replay, and follows the sam
     if (path === statusPath) {
       const check = ++statusChecks;
       return Response.json(check <= 2
-        ? { ...failedDocument, failure_notification_confirmed: check === 2 }
+        ? { ...interruptedDocument, failure_notification_confirmed: check === 2 }
         : completed);
     }
-    return Response.json({ items: [failedDocument], next_cursor: null });
+    return Response.json({ items: [interruptedDocument], next_cursor: null });
   });
 
   const view = renderDocuments();
@@ -685,7 +817,7 @@ test('checks notification status, prevents duplicate replay, and follows the sam
     .toBeInTheDocument();
   fireEvent.click(view.getByRole('button', { name: 'Check status again' }));
   const replay = await view.findByRole('button', { name: 'Replay extraction' });
-  expect(view.getByText('Replaying this PDF will likely fail again.')).toBeInTheDocument();
+  await waitFor(() => expect(replay).toBeEnabled());
   fireEvent.click(replay);
   fireEvent.click(replay);
   expect(fetchDocument.mock.calls.filter(([path]) => path.endsWith('/replay')))
@@ -739,13 +871,13 @@ test('updates the replayed row after another document is selected', async () => 
       return Response.json({ ...document, status: 'pending' }, { status: 202 });
     }
     if (path === statusPath) {
-      if (!replayed) return Response.json(failedDocument);
+      if (!replayed) return Response.json(interruptedDocument);
       if (!finished) return Response.json({ ...document, status: 'pending' });
       return Response.json({ ...document, status: 'completed', page_count: 1 });
     }
     const otherCompleted = { ...other, status: 'completed', page_count: 2 };
     if (path.endsWith(otherId)) return Response.json(otherCompleted);
-    return Response.json({ items: [failedDocument, otherCompleted], next_cursor: null });
+    return Response.json({ items: [interruptedDocument, otherCompleted], next_cursor: null });
   });
 
   const view = renderDocuments();
@@ -775,7 +907,7 @@ test('keeps a completed replay status when an older collection response arrives 
   stubDocuments((path) => {
     if (path === statusPath) {
       statusChecks++;
-      if (statusChecks === 1) return Response.json(failedDocument);
+      if (statusChecks === 1) return Response.json(interruptedDocument);
       if (statusChecks === 2) return Response.json({ ...document, status: 'pending' });
       return Response.json({ ...document, status: 'completed', page_count: 1 });
     }
@@ -794,7 +926,7 @@ test('keeps a completed replay status when an older collection response arrives 
   fireEvent.click(view.getByRole('link', { name: 'other.pdf' }));
   await waitFor(() => expect(window.location.search).toBe(`?document=${otherId}`));
   await waitFor(() => expect(statusChecks).toBe(3), { timeout: 3000 });
-  finishPage(Response.json({ items: [failedDocument], next_cursor: null }));
+  finishPage(Response.json({ items: [interruptedDocument], next_cursor: null }));
 
   const collection = view.getByRole('region', { name: 'Saved documents' });
   expect(await within(collection).findByText('Index unavailable')).toBeInTheDocument();

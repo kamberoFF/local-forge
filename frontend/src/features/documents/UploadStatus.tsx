@@ -1,8 +1,38 @@
 import { createMemo, Show } from 'solid-js';
 
-import { paths } from '../../router';
-import { readinessLabel } from './search-readiness';
+import { actionClass, fileInputClass, primaryActionClass, quietActionClass, RecoveryActions } from './DocumentControls';
+import { DOCUMENT_UNAVAILABLE, documentHref, useDocumentWorkspace } from './document-workspace';
+import { processingDescription } from './search-readiness';
 import { formatUploadSize, useUploads } from './upload-context';
+import type { UploadPhase } from './upload-context';
+
+export function uploadFilename(phase: UploadPhase) {
+  if ('attempt' in phase) return phase.attempt.filename;
+  return 'filename' in phase ? phase.filename || 'Uploaded PDF' : undefined;
+}
+
+export function uploadLabel(phase: UploadPhase) {
+  switch (phase.kind) {
+    case 'idle': return '';
+    case 'sending': return 'Uploading';
+    case 'confirming': return 'Waiting for confirmation';
+    case 'checking': return 'Checking upload status…';
+    case 'unconfirmed': return 'Upload unconfirmed';
+    case 'conflicted': return 'Retry rejected';
+    case 'accepted': return 'Upload confirmed';
+    case 'rejected': return 'Upload rejected';
+  }
+}
+
+export function uploadTone(phase: UploadPhase) {
+  switch (phase.kind) {
+    case 'accepted': return 'ready';
+    case 'conflicted':
+    case 'rejected':
+    case 'unconfirmed': return 'issue';
+    default: return 'working';
+  }
+}
 
 function progressText(loaded: number, total: number | null): string {
   if (total !== null && total > 0) {
@@ -12,243 +42,121 @@ function progressText(loaded: number, total: number | null): string {
   return `${formatUploadSize(loaded)} sent`;
 }
 
-function selectedFile(event: Event & { currentTarget: HTMLInputElement }) {
-  const file = event.currentTarget.files?.[0];
-  event.currentTarget.value = '';
-  return file;
-}
-
-export default function UploadStatus() {
+export default function UploadStatus(props: { close: () => void; onDismiss: () => void }) {
   const uploads = useUploads();
-  const phase = uploads.phase;
-  const sending = createMemo(() => {
-    const current = phase();
-    return current.kind === 'sending' ? current : undefined;
-  });
-  const confirming = createMemo(() => {
-    const current = phase();
-    return current.kind === 'confirming' ? current : undefined;
-  });
-  const accepted = createMemo(() => {
-    const current = phase();
-    return current.kind === 'accepted' ? current : undefined;
-  });
-  const recovery = createMemo(() => {
-    const current = phase();
-    return current.kind === 'unconfirmed' || current.kind === 'conflicted' ? current : undefined;
-  });
-  const checking = createMemo(() => {
-    const current = phase();
-    return current.kind === 'checking' ? current : undefined;
-  });
-  const rejected = createMemo(() => {
-    const current = phase();
-    return current.kind === 'rejected' ? current : undefined;
-  });
+  const workspace = useDocumentWorkspace();
+  const sending = () => {
+    const phase = uploads.phase();
+    return phase.kind === 'sending' ? phase : undefined;
+  };
+  const recovering = () => {
+    const phase = uploads.phase();
+    return phase.kind === 'unconfirmed' || phase.kind === 'conflicted' ? phase : undefined;
+  };
+  const accepted = () => {
+    const phase = uploads.phase();
+    return phase.kind === 'accepted' ? phase : undefined;
+  };
+  const rejected = () => {
+    const phase = uploads.phase();
+    return phase.kind === 'rejected' ? phase : undefined;
+  };
+  const detail = () => {
+    const current = accepted();
+    return current ? workspace.details().get(current.documentId) : undefined;
+  };
   const matchesSaved = createMemo(() => {
     const file = uploads.selection();
-    const saved = recovery()?.attempt;
+    const saved = recovering()?.attempt;
     return file !== undefined && saved !== undefined &&
       file.name === saved.filename && file.size === saved.byteSize;
   });
-  const active = createMemo(() =>
-    uploads.selection() !== undefined ||
-    uploads.limitsError() ||
-    phase().kind !== 'idle'
-  );
 
   return (
-    <div aria-live="polite">
-      <Show when={active()}>
-        <section
-          class="border-b border-slate-200 bg-white px-4 py-3 text-sm text-slate-700"
-          aria-label="Upload status"
-        >
-          <div class="mx-auto max-w-2xl space-y-2">
-            <Show when={uploads.selection()}>
-              {(file) => (
-                <p class="break-words">
-                  Selected: <strong>{file().name}</strong> ({formatUploadSize(file().size)}).
-                  <Show when={uploads.limits()}>
-                    {(limits) => (
-                      <>
-                        {' '}Maximum {formatUploadSize(limits().max_upload_bytes)} and{' '}
-                        {limits().max_pages.toLocaleString()} pages per PDF.
-                      </>
-                    )}
-                  </Show>
-                </p>
-              )}
-            </Show>
-
-            <Show when={uploads.limitsError()}>
-              <p class="text-red-700">
-                Could not load upload limits.{' '}
-                <button
-                  type="button"
-                  class="font-semibold underline"
-                  onClick={uploads.retryLimits}
-                >
-                  Retry limits
-                </button>
-              </p>
-            </Show>
-
-            <Show when={sending()}>
-              {(state) => (
-                <div>
-                  <p class="break-words">
-                    Uploading <strong>{state().attempt.filename}</strong> —{' '}
-                    {progressText(state().progress.loaded, state().progress.total)}
-                  </p>
-                  <Show
-                    when={state().progress.total !== null}
-                    fallback={<progress aria-label="PDF transfer" class="mt-1 h-2 w-full" />}
-                  >
-                    <progress
-                      aria-label="PDF transfer"
-                      class="mt-1 h-2 w-full"
-                      value={state().progress.loaded}
-                      max={state().progress.total ?? undefined}
-                    />
-                  </Show>
-                </div>
-              )}
-            </Show>
-
-            <Show when={confirming()}>
-              {(state) => (
-                <p class="break-words">
-                  <strong>Waiting for confirmation</strong> — {state().attempt.filename}
-                </p>
-              )}
-            </Show>
-
-            <Show when={checking()}>
-              <p>Checking upload status…</p>
-            </Show>
-
-            <Show when={recovery()}>
-              {(state) => (
-                <div class="space-y-2">
-                  <p class="break-words">
-                    <strong>{state().kind === 'conflicted' ? 'Retry rejected' : 'Unconfirmed'}</strong>
-                    {' '}— {state().attempt.filename} (
-                    {formatUploadSize(state().attempt.byteSize)}). {state().message}
-                  </p>
-                  <div class="flex flex-wrap items-center gap-3">
-                    <button
-                      type="button"
-                      class="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold hover:bg-slate-50"
-                      onClick={uploads.checkStatus}
-                    >
-                      Check status
-                    </button>
-                    <label class="font-semibold">
-                      Choose the same PDF to retry
-                      <input
-                        class="mt-1 block w-full font-normal"
-                        type="file"
-                        accept=".pdf,application/pdf"
-                        onChange={(event) => {
-                          const file = selectedFile(event);
-                          if (file !== undefined) uploads.selectFile(file);
-                        }}
-                      />
-                    </label>
-                    <Show when={matchesSaved()}>
-                      <button
-                        type="button"
-                        disabled={uploads.limits() === undefined}
-                        class="rounded-lg bg-slate-900 px-3 py-1.5 font-semibold text-white hover:bg-slate-700"
-                        onClick={() => uploads.start()}
-                      >
-                        Retry upload
-                      </button>
-                    </Show>
-                    <button
-                      type="button"
-                      class="font-semibold underline"
-                      onClick={uploads.dismiss}
-                    >
-                      Discard upload recovery
-                    </button>
-                  </div>
-                </div>
-              )}
-            </Show>
-
-            <Show when={rejected()}>
-              {(state) => (
-                <div class="space-y-2">
-                  <p role="alert" class="break-words text-red-700">
-                    {state().message} {state().filename} was not accepted.
-                  </p>
-                  <div class="flex flex-wrap items-center gap-3">
-                    <a
-                      class="font-semibold text-sky-800 underline"
-                      href={`${paths()}#upload-heading`}
-                    >
-                      Choose another PDF
-                    </a>
-                    <button
-                      type="button"
-                      class="font-semibold underline"
-                      onClick={uploads.dismiss}
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                </div>
-              )}
-            </Show>
-
-            <Show when={accepted()}>
-              {(state) => (
-                <div class="space-y-1">
-                  <p class="break-words">
-                    Uploaded{' '}
-                    <a
-                      class="font-semibold text-sky-800 underline"
-                      href={`${paths()}?document=${state().documentId}`}
-                    >
-                      {state().filename || 'PDF'}
-                    </a>
-                    <Show when={uploads.acceptedReadiness()}>
-                      {(document) => <> · {readinessLabel(document())}</>}
-                    </Show>
-                    <Show when={uploads.readinessError()}>
-                      {' '}· Last known readiness is stale.
-                    </Show>
-                    <Show when={uploads.readinessUnavailable()}>
-                      {' '}· This document is no longer available.
-                    </Show>
-                  </p>
-                  <Show when={uploads.readinessError() || uploads.readinessUnavailable()}>
-                    <button
-                      type="button"
-                      class="font-semibold text-sky-800 underline"
-                      onClick={uploads.checkReadiness}
-                    >
-                      Retry readiness
-                    </button>
-                  </Show>
-                  <Show when={!uploads.acceptedReadiness() && !uploads.readinessUnavailable()}>
-                    <p>Checking preparation…</p>
-                  </Show>
-                  <button
-                    type="button"
-                    class="font-semibold underline"
-                    onClick={uploads.dismiss}
-                  >
-                    Dismiss
-                  </button>
-                </div>
-              )}
+    <section aria-label="Upload status" class="space-y-3 text-sm text-muted" aria-live="polite">
+      <Show when={sending()}>
+        {(state) => (
+          <div>
+            <p>{progressText(state().progress.loaded, state().progress.total)}</p>
+            <Show when={state().progress.total !== null} fallback={<progress aria-label="PDF transfer" class="mt-1 h-2 w-full" />}>
+              <progress aria-label="PDF transfer" class="mt-1 h-2 w-full" value={state().progress.loaded} max={state().progress.total ?? undefined} />
             </Show>
           </div>
-        </section>
+        )}
       </Show>
-    </div>
+      <Show when={uploads.phase().kind === 'confirming'}>
+        <p>The transfer is complete. Waiting for the server to confirm receipt.</p>
+      </Show>
+      <Show when={recovering()}>
+        {(phase) => (
+          <>
+            <p>{phase().message}</p>
+            <div class="flex flex-wrap gap-2">
+              <button type="button" class={primaryActionClass} onClick={uploads.checkStatus}>Check status</button>
+              <button type="button" class={quietActionClass} onClick={() => props.onDismiss()}>Discard upload recovery</button>
+            </div>
+            <label class="block font-semibold">
+              Choose the same PDF to retry
+              <input class={`${fileInputClass} mt-1.5 font-normal`} type="file" accept=".pdf,application/pdf"
+                onChange={(event) => {
+                  const file = event.currentTarget.files?.[0];
+                  if (file) uploads.selectFile(file);
+                }} />
+            </label>
+            <Show when={uploads.selection() && !matchesSaved()}>
+              <p class="text-danger">Choose the original PDF with the same filename and size.</p>
+            </Show>
+            <Show when={uploads.limitsError()}>
+              <p class="text-danger">Could not load upload limits.</p>
+              <button type="button" class={actionClass} onClick={uploads.retryLimits}>Retry limits</button>
+            </Show>
+            <Show when={matchesSaved()}>
+              <button type="button" disabled={!uploads.limits()} class={actionClass} onClick={() => uploads.start()}>
+                Retry upload
+              </button>
+            </Show>
+          </>
+        )}
+      </Show>
+      <Show when={rejected()}>
+        {(state) => (
+          <>
+            <p role="alert" class="text-danger">{state().message} The server did not accept the upload.</p>
+            <div class="flex flex-wrap gap-2">
+              <button type="button" class={primaryActionClass} onClick={() => { props.close(); workspace.openUpload(); }}>Choose another PDF</button>
+              <button type="button" class={quietActionClass} onClick={() => props.onDismiss()}>Dismiss</button>
+            </div>
+          </>
+        )}
+      </Show>
+      <Show when={accepted()}>
+        {(state) => (
+          <>
+            <p>Upload confirmed.</p>
+            <Show when={detail()?.status && detail()?.statusError !== DOCUMENT_UNAVAILABLE && detail()?.status}>
+              {(document) => (
+                <>
+                  <p>{processingDescription(document())}</p>
+                  <RecoveryActions document={document()} beforeUpload={props.close} />
+                </>
+              )}
+            </Show>
+            <Show when={detail()?.statusError}>
+              <p class="text-danger">{detail()?.statusError}</p>
+            </Show>
+            <Show when={!detail()?.status && !detail()?.statusError}><p>Checking preparation…</p></Show>
+            <div class="flex flex-wrap gap-2">
+              <Show when={detail()?.statusError !== DOCUMENT_UNAVAILABLE}>
+                <a class={actionClass} href={documentHref(state().documentId)} onClick={props.close}>View document</a>
+              </Show>
+              <Show when={detail()?.statusError || detail()?.status?.status === 'pending' || detail()?.status?.status === 'processing'}>
+                <button type="button" class={actionClass} onClick={() => workspace.checkStatus(state().documentId, true)}>Retry readiness</button>
+              </Show>
+              <button type="button" class={quietActionClass} onClick={() => props.onDismiss()}>Dismiss</button>
+            </div>
+          </>
+        )}
+      </Show>
+    </section>
   );
 }
