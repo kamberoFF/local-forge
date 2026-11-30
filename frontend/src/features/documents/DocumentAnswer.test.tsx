@@ -83,7 +83,7 @@ async function ask(view: ReturnType<typeof renderApp>, question: string) {
   fireEvent.input(await view.findByRole('textbox', { name: 'Question' }), {
     target: { value: question },
   });
-  const submit = view.getByRole('button', { name: 'Ask PDFs' });
+  const submit = view.getByRole('button', { name: 'Send' });
   await waitFor(() => expect(submit).toBeEnabled());
   fireEvent.click(submit);
 }
@@ -285,7 +285,8 @@ test('submits and retries saved selections when no PDFs remain ready', async () 
   expect(submitted.getByText(/PDF scope/)).toHaveTextContent(readyPdf.filename);
 
   await chooseAllPdfs(view);
-  expect(view.getByRole('button', { name: 'Ask PDFs' })).toBeDisabled();
+  fireEvent.input(view.getByRole('textbox', { name: 'Question' }), { target: { value: 'A new question' } });
+  expect(view.getByRole('button', { name: 'Send' })).toBeDisabled();
   const scoped = within(view.getByRole('article', { name: 'Earlier selected question' }));
   const retry = scoped.getByRole('button', { name: 'Retry' });
   expect(retry).toBeEnabled();
@@ -578,7 +579,8 @@ test('gates Ask PDFs on library readiness and marks the last status stale after 
     },
   );
   const view = renderApp();
-  const submit = await view.findByRole('button', { name: 'Ask PDFs' });
+  const submit = await view.findByRole('button', { name: 'Send' });
+  fireEvent.input(view.getByRole('textbox', { name: 'Question' }), { target: { value: 'Check readiness' } });
   expect(await view.findByRole('link', { name: 'Upload a PDF' })).toHaveAttribute('href', '/#upload-heading');
   expect(submit).toBeDisabled();
   expect(await view.findByText('PDFs are being prepared for search.', {}, { timeout: 6500 })).toBeInTheDocument();
@@ -738,7 +740,7 @@ test('keeps a pending request across navigation and lets the user return and sto
   const signal = fetchDocument.mock.calls.find(([path]) => path === '/api/documents/ask')?.[1].signal;
   expect(signal?.aborted).toBe(false);
   fireEvent.click(view.getByRole('button', { name: 'New chat' }));
-  expect(await view.findByRole('button', { name: 'Ask PDFs' })).toBeDisabled();
+  expect(await view.findByRole('button', { name: 'Send' })).toBeDisabled();
   fireEvent.click(view.getByRole('button', { name: /Leave during this request.*Answering/ }));
   fireEvent.click(await view.findByRole('button', { name: 'Stop' }));
   expect(signal?.aborted).toBe(true);
@@ -843,14 +845,85 @@ test('offers another delete attempt without hiding an unsaved deletion', async (
   await waitFor(() => expect(view.queryByRole('button', { name: 'Keep if deletion fails' })).toBeNull());
 });
 
+test('keeps the editor during composition and only sends with an unmodified Enter', async () => {
+  const stream = answerStream();
+  const fetchDocument = stubApi(() => stream.response);
+  const view = renderApp('/ask?mode=general');
+  await view.findByRole('heading', { name: 'General chat', level: 1 });
+  const question = view.getByRole('textbox', { name: 'Question' });
+  const send = view.getByRole('button', { name: 'Send' });
+  expect(send).toBeDisabled();
+
+  fireEvent.compositionStart(question);
+  fireEvent.input(question, { target: { value: '東京' }, isComposing: true });
+  expect(fireEvent.keyDown(question, { key: 'Enter', isComposing: true })).toBe(true);
+  expect(question).toHaveValue('東京');
+  expect(send).toBeDisabled();
+  fireEvent.compositionEnd(question, { data: '東京' });
+  await waitFor(() => expect(send).toBeEnabled());
+
+  expect(fireEvent.keyDown(question, { key: 'Enter', shiftKey: true })).toBe(true);
+  fireEvent.input(question, { target: { value: '東京\nA new line' } });
+  expect(fetchDocument.mock.calls.every(([path]) => path !== '/api/chat')).toBe(true);
+  expect(fireEvent.keyDown(question, { key: 'Enter' })).toBe(false);
+  await waitFor(() => expect(fetchDocument).toHaveBeenCalledWith('/api/chat', expect.objectContaining({
+    body: JSON.stringify({ prompt: '東京\nA new line' }),
+  })));
+  expect(question).toHaveValue('');
+  fireEvent.click(view.getByRole('button', { name: 'Stop' }));
+  await view.findByText('Answer stopped.');
+});
+
+test('restores unsent text for separate conversations and draft modes after navigation', async () => {
+  const history = await openHistory();
+  await history.create({
+    id: crypto.randomUUID(), title: 'Saved PDF one', mode: 'pdfs', updatedAt: 1, turns: [],
+  });
+  await history.create({
+    id: crypto.randomUUID(), title: 'Saved PDF two', mode: 'pdfs', updatedAt: 2, turns: [],
+  });
+  history.close();
+  stubApi(() => Response.json({}, { status: 404 }));
+  const view = renderApp();
+  const field = () => view.getByRole('textbox', { name: 'Question' });
+  const type = (value: string) => fireEvent.input(field(), { target: { value } });
+  const expectText = (value: string) => waitFor(() => expect(field()).toHaveValue(value));
+
+  await view.findByRole('heading', { name: 'Saved PDF two', level: 1 });
+  type('Draft for PDF two');
+  fireEvent.click(view.getByRole('button', { name: 'Saved PDF one' }));
+  await expectText('');
+  type('Draft for PDF one');
+  fireEvent.click(view.getByRole('button', { name: 'Saved PDF two' }));
+  await expectText('Draft for PDF two');
+
+  fireEvent.click(view.getByRole('button', { name: 'New chat' }));
+  await expectText('');
+  type('Draft for a new PDF chat');
+  fireEvent.click(view.getByRole('link', { name: 'General chat' }), { button: 0 });
+  await expectText('');
+  type('Draft for a new General chat');
+  fireEvent.click(view.getByRole('link', { name: 'Documents' }), { button: 0 });
+  await view.findByRole('heading', { name: 'Documents', level: 1 });
+  fireEvent.click(view.getByRole('link', { name: 'General chat' }), { button: 0 });
+  await expectText('Draft for a new General chat');
+  fireEvent.change(view.getByRole('combobox', { name: 'Chat mode' }), { target: { value: 'pdfs' } });
+  await expectText('Draft for a new PDF chat');
+  fireEvent.click(view.getByRole('button', { name: 'Saved PDF one' }));
+  await expectText('Draft for PDF one');
+});
+
 test('streams General chat in an empty library and restores its mode', async () => {
   const first = answerStream();
   const followUp = answerStream();
   const attempts = [first.response, followUp.response];
+  const writeText = vi.fn<Navigator['clipboard']['writeText']>().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { clipboard: { writeText } }));
   const fetchDocument = stubApi(() => attempts.shift() ?? Response.error(), () => Response.json({ status: 'empty' }));
   const view = renderApp();
   await view.findByRole('link', { name: 'Upload a PDF' });
   fireEvent.change(view.getByRole('combobox', { name: 'Chat mode' }), { target: { value: 'general' } });
+  await view.findByRole('heading', { name: 'General chat', level: 1 });
   fireEvent.input(view.getByRole('textbox', { name: 'Question' }), { target: { value: 'General question' } });
   const send = await view.findByRole('button', { name: 'Send' });
   await waitFor(() => expect(send).toBeEnabled());
@@ -875,24 +948,35 @@ test('streams General chat in an empty library and restores its mode', async () 
       ],
     }),
   })));
-  await followUp.write({ type: 'delta', text: '### Example\n\n1. Use **Python**.\n\n``' });
+  const introduction = '### Example\n\n1. Use **Python**.\n\n``';
+  const code = '`python\nif node:\n    return node';
+  const conclusion = '\n```\n\n| Language | Check |\n| --- | --- |\n| Python | Use `node` |\n\n' +
+    'Use `node`. [Example link](https://example.test)\n\n' +
+    '<b>raw HTML</b> [Blocked link](javascript:alert(1)) ![Image description](https://example.test/image.png)';
+  await followUp.write({ type: 'delta', text: introduction });
   const followUpTurn = within(view.getByRole('article', { name: 'Where did I pick?' }));
   expect(await followUpTurn.findByRole('heading', { name: 'Example', level: 3 })).toBeInTheDocument();
   expect(followUpTurn.getByRole('listitem').querySelector('strong')).toHaveTextContent('Python');
-  await followUp.write({ type: 'delta', text: '`python\nif node:\n    return node' });
+  await followUp.write({ type: 'delta', text: code });
   const answer = followUpTurn.getByRole('region', { name: 'Answer' });
   await waitFor(() => expect(answer.querySelector('pre code')?.textContent).toBe('if node:\n    return node'));
-  await followUp.write({
-    type: 'delta',
-    text: '\n```\n\nUse `node`. [Example link](https://example.test)\n\n' +
-      '<b>raw HTML</b> [Blocked link](javascript:alert(1)) ![Image description](https://example.test/image.png)',
-  });
+  const copyCode = within(answer).getByRole('button', { name: 'Copy code' });
+  copyCode.focus();
+  fireEvent.click(copyCode);
+  await within(answer).findByText('Code copied.');
+  expect(writeText).toHaveBeenCalledWith('if node:\n    return node');
+  await followUp.write({ type: 'delta', text: conclusion });
   expect(await within(answer).findByRole('link', { name: 'Example link' })).toHaveAttribute('href', 'https://example.test');
+  expect(within(answer).getByRole('button', { name: 'Copy code' })).toHaveFocus();
+  expect(within(answer).getByRole('table')).toHaveTextContent('Python');
   expect(answer.querySelector('p code')).toHaveTextContent('node');
   expect(answer).toHaveTextContent('<b>raw HTML</b>');
   expect(answer).toHaveTextContent('Image description');
   expect(answer.querySelector('b, img')).toBeNull();
   expect(within(answer).queryByRole('link', { name: 'Blocked link' })).toBeNull();
+  fireEvent.click(within(answer).getByRole('button', { name: 'Copy answer Markdown' }));
+  await within(answer).findByText('Answer Markdown copied.');
+  expect(writeText).toHaveBeenCalledWith(introduction + code + conclusion);
   fireEvent.click(view.getByRole('button', { name: 'Stop' }));
   expect(await view.findByText('Answer stopped.')).toBeInTheDocument();
   expect(answer.querySelector('pre code')?.textContent).toBe('if node:\n    return node\n');
@@ -903,7 +987,7 @@ test('streams General chat in an empty library and restores its mode', async () 
   const restoredTurn = within(await restored.findByRole('article', { name: 'Where did I pick?' }));
   expect(restoredTurn.getByRole('region', { name: 'Answer' }).querySelector('pre code')?.textContent)
     .toBe('if node:\n    return node\n');
-  expect(restored.getByRole('button', { name: 'Send' })).toBeEnabled();
+  expect(restored.getByRole('button', { name: 'Send' })).toBeDisabled();
   expect(fetchDocument.mock.calls.every(([path]) => path !== '/api/documents/ask')).toBe(true);
 });
 

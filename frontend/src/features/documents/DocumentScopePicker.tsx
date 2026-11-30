@@ -80,11 +80,11 @@ export default function DocumentScopePicker(props: {
   function Choice(props: { document: ScopeDocument; unlisted?: boolean }) {
     const checked = () => selectedIds().has(props.document.document_id);
     return (
-      <label class="flex items-start gap-2 rounded-lg p-2 text-sm hover:bg-slate-100">
+      <label class="flex min-h-11 items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm hover:bg-subtle">
         <input
           type="checkbox"
           id={`${headingId}-${props.document.document_id}`}
-          class="mt-0.5 size-4 shrink-0"
+          class="size-4 shrink-0"
           checked={checked()}
           disabled={!checked() && selected().length >= maxSelectedPdfs}
           onChange={(event) => {
@@ -95,7 +95,7 @@ export default function DocumentScopePicker(props: {
             toggle(props.document, event.currentTarget.checked);
           }}
         />
-        <span class="min-w-0 wrap-break-word">{scopeDocumentLabel(props.document, showId(props.document))}</span>
+        <span class="min-w-0 wrap-anywhere">{scopeDocumentLabel(props.document, showId(props.document))}</span>
       </label>
     );
   }
@@ -104,19 +104,19 @@ export default function DocumentScopePicker(props: {
     <dialog
       ref={dialog}
       aria-labelledby={headingId}
-      class="m-auto max-h-[85dvh] w-[min(32rem,calc(100%-1.5rem))] overflow-y-auto overscroll-contain rounded-xl border-0 bg-white p-4 text-slate-900 shadow-xl backdrop:bg-slate-950/40 sm:p-5"
+      class="m-auto max-h-[85dvh] w-[min(30rem,calc(100%-1.5rem))] overflow-y-auto overscroll-contain scroll-pb-28 rounded-xl border border-line bg-panel p-4 text-ink shadow-xl backdrop:bg-scrim sm:p-5"
       onCancel={(event) => {
         event.preventDefault();
         close();
       }}
     >
-      <h2 ref={heading} id={headingId} tabindex="-1" class="text-lg font-bold">Choose PDFs to ask</h2>
-      <p class="mt-1 text-sm text-slate-700">You can select up to {maxSelectedPdfs} PDFs per question.</p>
+      <h2 ref={heading} id={headingId} tabindex="-1" class="text-xl font-semibold">Choose PDFs to ask</h2>
+      <p class="mt-1 text-sm text-muted">You can select up to {maxSelectedPdfs} PDFs per question.</p>
       <button type="button" class={`${buttonClass} mt-3`} onClick={() => close(allIndexedPdfs)}>Use all indexed PDFs</button>
       <Show when={unlisted().length}>
         <fieldset class="mt-4 min-w-0">
           <legend class="text-sm font-semibold">Selected PDFs outside the ready list</legend>
-          <p class="my-1 text-sm text-slate-700">
+          <p class="my-1 text-sm text-muted">
             {library.loading() || library.hasNext()
               ? 'Load more PDFs to find them or clear their checkboxes.'
               : 'Clear the checkboxes for PDFs that are unavailable.'}
@@ -131,12 +131,12 @@ export default function DocumentScopePicker(props: {
         <For each={library.ready()} keyed={(document) => document.document_id}>
           {(document) => <Choice document={document()} />}
         </For>
-        <Show when={library.loading()}><p role="status" class="my-2 text-sm text-slate-700">Loading ready PDFs…</p></Show>
+        <Show when={library.loading()}><p role="status" class="my-2 text-sm text-muted">Loading ready PDFs…</p></Show>
         <Show when={!library.loading() && !library.failed() && library.ready().length === 0}>
-          <p class="my-2 text-sm text-slate-700">{library.hasNext() ? 'No ready PDFs on this page.' : 'No ready PDFs found.'}</p>
+          <p class="my-2 text-sm text-muted">{library.hasNext() ? 'No ready PDFs on this page.' : 'No ready PDFs found.'}</p>
         </Show>
         <Show when={library.failed()}>
-          <p role="alert" class="mt-2 text-sm text-red-700">Could not load ready PDFs.</p>
+          <p role="alert" class="mt-2 text-sm text-danger">Could not load ready PDFs.</p>
         </Show>
         <Show when={library.hasNext()}>
           <button type="button" class={`${buttonClass} my-2 aria-disabled:opacity-50`} aria-disabled={library.loading() ? 'true' : undefined}
@@ -145,12 +145,13 @@ export default function DocumentScopePicker(props: {
           </button>
         </Show>
       </fieldset>
-      <div class="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-slate-200 pt-3">
-        <p role="status" class="mr-auto text-sm text-slate-700">
+      <div class="sticky -bottom-4 mt-3 -mx-4 flex flex-wrap items-center justify-end gap-2 border-t border-line bg-panel px-4 py-3 sm:-bottom-5 sm:-mx-5 sm:px-5">
+        <p role="status" class="mr-auto text-sm text-muted">
           {selected().length === 1 ? '1 PDF selected' : `${selected().length} PDFs selected`}
         </p>
         <button ref={cancelButton} type="button" class={buttonClass} onClick={() => close()}>Cancel</button>
-        <button type="button" class={buttonClass} disabled={!selected().length || !!unlisted().length} onClick={apply}>Use selected PDFs</button>
+        <button type="button" class="min-h-9 rounded-lg bg-accent px-3 py-1.5 text-sm font-semibold text-on-accent hover:bg-accent-hover disabled:bg-subtle disabled:text-soft pointer-coarse:min-h-11"
+          disabled={!selected().length || !!unlisted().length} onClick={apply}>Use selected PDFs</button>
       </div>
     </dialog>
   );

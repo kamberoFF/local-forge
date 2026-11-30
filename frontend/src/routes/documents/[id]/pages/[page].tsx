@@ -47,16 +47,16 @@ export default function PagePreview(props: RouteProps<'/documents/:id/pages/:pag
   onSettled(() => { focusHeading(); });
 
   return (
-    <main class="bg-slate-50 px-4 py-6 text-slate-900 sm:py-10">
+    <main class="min-h-full bg-canvas px-4 py-6 text-ink sm:py-10">
       <Title>{`${title()} | Local Forge`}</Title>
       <div class="mx-auto max-w-5xl space-y-4">
         <h1 ref={heading} tabindex="-1" class="text-3xl font-bold tracking-tight">{title()}</h1>
         <a
-          class="inline-block text-sm font-medium text-sky-800 underline"
+          class="inline-flex min-h-9 items-center text-sm font-medium text-accent underline underline-offset-2 hover:text-accent-hover pointer-coarse:min-h-11"
           href={returnHref()}
           rel="external"
         >Back to conversation</a>
-        <Show when={source()} keyed fallback={<p role="alert" class="text-sm text-red-700">Source unavailable.</p>}>
+        <Show when={source()} keyed fallback={<p role="alert" class="rounded-md bg-danger-soft px-3 py-2 text-sm text-danger">Source unavailable.</p>}>
           {(current) => <SourcePreview page={current.page} range={current.range} focusHeading={focusHeading} />}
         </Show>
       </div>

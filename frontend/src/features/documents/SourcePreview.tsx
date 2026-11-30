@@ -14,7 +14,7 @@ export default function SourcePreview(props: {
 
   return (
     <>
-      <p role="status" class="text-sm text-slate-700 empty:sr-only">
+      <p role="status" class="text-sm text-muted empty:sr-only">
         <Switch>
           <Match when={preview.kind() === 'loading' || (preview.image() && !preview.decoded())}>Loading page preview…</Match>
           <Match when={preview.image()?.highlightUnavailable}>Highlight unavailable.</Match>
@@ -23,7 +23,7 @@ export default function SourcePreview(props: {
       <Show when={preview.image()} keyed>
         {(current) => (
           <img
-            class="mx-auto h-auto max-w-full rounded-md border border-slate-200 bg-white shadow-sm"
+            class="mx-auto h-auto max-w-full rounded-sm border border-line bg-canvas"
             src={current.src}
             alt={`Original PDF page ${props.page.pageNumber}`}
             aria-describedby={preview.description() ? descriptionId : undefined}
@@ -33,11 +33,11 @@ export default function SourcePreview(props: {
         )}
       </Show>
       <Show when={preview.kind() === 'missing'}>
-        <p role="alert" class="text-sm text-red-700">Source unavailable.</p>
+        <p role="alert" class="rounded-md bg-danger-soft px-3 py-2 text-sm text-danger">Source unavailable.</p>
       </Show>
       <Show when={preview.kind() === 'failed'}>
-        <p role="alert" class="text-sm text-red-700">Page preview unavailable.</p>
-        <button type="button" class="rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-medium" onClick={() => {
+        <p role="alert" class="rounded-md bg-danger-soft px-3 py-2 text-sm text-danger">Page preview unavailable.</p>
+        <button type="button" class="min-h-9 rounded-lg border border-control bg-panel px-3 py-1.5 text-sm font-medium hover:bg-subtle pointer-coarse:min-h-11" onClick={() => {
           props.focusHeading();
           preview.retry();
         }}>
@@ -47,7 +47,7 @@ export default function SourcePreview(props: {
       <Show when={preview.kind() !== 'missing'}>
         <p id={descriptionId} hidden>{preview.description()}</p>
         <Show when={preview.decoded() || preview.kind() === 'failed'}>
-          <p role="status" class="text-sm text-slate-700 empty:sr-only">
+          <p role="status" class="text-sm text-muted empty:sr-only">
             <Switch>
               <Match when={preview.textKind() === 'loading'}>Loading page text…</Match>
               <Match when={preview.textKind() === 'unavailable'}>Page text unavailable.</Match>
@@ -55,11 +55,11 @@ export default function SourcePreview(props: {
           </p>
           <Show when={preview.text()} keyed>
             {(current) => (
-              <section class="rounded-md border border-slate-200 bg-white p-4" aria-labelledby={textHeadingId}>
+              <section class="rounded-sm border border-line bg-canvas p-4 sm:p-5" aria-labelledby={textHeadingId}>
                 <h3 id={textHeadingId} class="font-semibold">Extracted text</h3>
-                <pre class="mt-3 font-sans leading-relaxed wrap-break-word whitespace-pre-wrap">
+                <pre class="mt-3 font-sans leading-relaxed wrap-anywhere whitespace-pre-wrap">
                   <Show when={preview.passage()} keyed fallback={current.text}>
-                    {(parts) => <>{parts.before}<mark class="bg-amber-200 text-slate-950">{parts.passage}</mark>{parts.after}</>}
+                    {(parts) => <>{parts.before}<mark class="box-decoration-clone bg-highlight px-0.5 text-ink">{parts.passage}</mark>{parts.after}</>}
                   </Show>
                 </pre>
               </section>

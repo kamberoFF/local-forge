@@ -24,6 +24,7 @@ function createWorkspace() {
   const [chats, setChats] = createSignal<Conversation[]>([]);
   const [selectedId, setSelectedId] = createSignal<string>();
   const [draftMode, setDraftMode] = createSignal<ChatMode>('pdfs');
+  const [drafts, setDrafts] = createSignal(new Map<string, string>());
   const [scopeOverride, setScope] = createSignal<DocumentScope>();
   const [loading, setLoading] = createSignal(true);
   const [storageError, setStorageError] = createSignal('');
@@ -32,6 +33,8 @@ function createWorkspace() {
   const [stage, setStage] = createSignal<GenerationStage>('preparing');
   const selected = () => chats().find((chat) => chat.id === selectedId());
   const mode = () => selected()?.mode ?? draftMode();
+  const editorId = () => selectedId() ?? mode();
+  const draftText = () => drafts().get(editorId()) ?? '';
   const composerScope = () => scopeOverride() ?? turnScope(selected()?.turns.at(-1));
   const generation = () => {
     const target = lastGeneration();
@@ -94,6 +97,16 @@ function createWorkspace() {
     void persist((storage) => storage.select(id));
   }
 
+  function saveDraft(text: string, id = editorId()) {
+    setDrafts((previous) => {
+      if ((previous.get(id) ?? '') === text) return previous;
+      const next = new Map(previous);
+      if (text) next.set(id, text);
+      else next.delete(id);
+      return next;
+    });
+  }
+
   function newChat(mode: ChatMode = 'pdfs') {
     setScope(undefined);
     setDraftMode(mode);
@@ -135,6 +148,7 @@ function createWorkspace() {
   async function remove(id: string) {
     if (active()?.chatId === id) stop();
     if (!await persist((storage) => storage.remove(id))) return false;
+    saveDraft('', id);
     if (selectedId() === id) {
       setScope(undefined);
       setDraftMode(mode());
@@ -225,6 +239,7 @@ function createWorkspace() {
 
   function submit(question: string) {
     if (active() || loading()) return;
+    saveDraft('');
     const id = crypto.randomUUID();
     const turn: ChatTurn = {
       id, attemptId: id, question, outcome: 'pending', paragraphs: [],
@@ -269,7 +284,8 @@ function createWorkspace() {
 
   return {
     chats, selected, selectedId, loading, storageError, active, stage, generation,
-    mode, openMode, setDraftMode, composerScope, setScope, newChat, select, rename, remove, submit, stop, retry,
+    mode, openMode, setDraftMode, editorId, draftText, saveDraft, composerScope, setScope, newChat, select, rename, remove,
+    submit, stop, retry,
   };
 }
 
