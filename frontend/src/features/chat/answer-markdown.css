@@ -1,0 +1,51 @@
+@reference "tailwindcss";
+
+.answer-markdown {
+  > :where(* + *) {
+    @apply mt-3;
+  }
+
+  :where(h1, h2, h3, h4, h5, h6) {
+    @apply font-semibold text-slate-900;
+  }
+
+  :where(h1, h2) {
+    @apply text-lg;
+  }
+
+  :where(ol, ul) {
+    @apply space-y-1 pl-6;
+  }
+
+  :where(ol) {
+    @apply list-decimal;
+  }
+
+  :where(ul) {
+    @apply list-disc;
+  }
+
+  :where(blockquote) {
+    @apply border-l-2 border-slate-300 pl-3 text-slate-600;
+  }
+
+  :where(a) {
+    @apply text-sky-800 underline;
+  }
+
+  :where(pre) {
+    @apply max-w-full overflow-x-auto rounded-lg bg-slate-900 p-3 text-sm whitespace-pre text-slate-100;
+  }
+
+  :where(:not(pre) > code) {
+    @apply rounded bg-slate-100 px-1 py-0.5 text-sm;
+  }
+
+  :where(table) {
+    @apply block max-w-full overflow-x-auto text-sm;
+  }
+
+  :where(th, td) {
+    @apply border border-slate-200 px-2 py-1;
+  }
+}

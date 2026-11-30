@@ -4,46 +4,90 @@ Local Forge is a self-hosted document intelligence platform with asynchronous PD
 
 ## Start local development
 
-Prometheus and document metrics are off by default. To collect metrics on this run, follow [Enable local document metrics](#enable-local-document-metrics) before starting the API and extraction worker.
+Use Windows PowerShell from the repository root, the folder containing `compose.yaml`. This setup runs the full app with PDF extraction, indexing, and local Ollama models.
 
-Install Docker Desktop with Compose, uv, and Bun. uv uses the Python 3.14 version declared in `backend/.python-version`.
+### First start
 
-1. Start Docker Desktop. From the repository root, copy the environment template if you need a `.env` file.
+1. Install Docker Desktop, uv, and Bun. uv uses the Python version in `backend/.python-version`.
+2. Create `.env` if needed, then open it.
 
    ```powershell
    if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+   notepad .env
    ```
 
-   Set `POSTGRES_PASSWORD` in `.env`. From the host, connect to PostgreSQL at `127.0.0.1:5433` and Ollama at `127.0.0.1:11434`. To change either host port, set `POSTGRES_PORT` or `OLLAMA_PORT` in `.env`. PostgreSQL listens on port 5432 inside the container.
+   Fill in any blank `POSTGRES_PASSWORD`, `MINIO_PASSWORD`, and `RABBITMQ_PASSWORD` values, then save the file. Use at least eight characters for `MINIO_PASSWORD`.
 
-2. Start the services, then download the default chat model once.
-
-   ```powershell
-   docker compose up -d --wait
-   docker compose exec ollama-inference ollama pull qwen3:4b
-   ```
-
-   Docker Desktop groups `postgres-pgvector` and `ollama-inference` under `local-forge`. The Ollama service runs on CPU and stores the 2.5 GB model in a named volume. To use a local GPU-enabled Ollama instance, run `docker compose up -d --wait postgres-pgvector` and run `ollama pull qwen3:4b` on your host. See the [Ollama Windows setup](https://docs.ollama.com/windows).
-
-3. Start FastAPI in a terminal from the repository root.
+3. Install the frontend dependencies.
 
    ```powershell
-   cd backend
-   uv sync --locked
-   uv run --locked fastapi dev
-   ```
-
-   The API serves its interactive documentation at `http://127.0.0.1:8000/docs`. To use a different Ollama port or model, set `OLLAMA_BASE_URL` or `OLLAMA_MODEL` in this terminal before starting FastAPI. See the [backend settings and chat contract](backend/README.md).
-
-4. Start the frontend in another terminal from the repository root.
-
-   ```powershell
-   cd frontend
+   Push-Location frontend
    bun install --frozen-lockfile
-   bun run dev
+   Pop-Location
    ```
 
-   Vite prints the frontend URL, usually `http://localhost:3000`.
+4. Continue with [Start the app](#start-the-app). uv installs the backend dependencies when you run the migration.
+
+### Start the app
+
+Follow these steps on the first start and on subsequent starts.
+
+Prometheus and document metrics are off by default. To collect metrics on this run, follow [Enable local document metrics](#enable-local-document-metrics) before starting the API and extraction worker in step 3.
+
+1. Open Docker Desktop and wait for its engine to start. Start the containers from the repository root and wait for Compose to finish. The first start can take a few minutes while Docker builds MinIO and downloads images.
+
+   ```powershell
+   docker compose -f compose.yaml -f compose.ingestion.yaml up -d --wait
+   ```
+
+   On the first start, download both models into the Ollama container. Docker keeps the models between starts.
+
+   ```powershell
+   docker compose exec -T ollama-inference ollama pull qwen3:4b
+   docker compose exec -T ollama-inference ollama pull embeddinggemma:300m
+   ```
+
+2. Apply the database migrations before starting the API and workers. This command also works when the database is already up to date.
+
+   ```powershell
+   Push-Location backend
+   uv run --locked --env-file ../.env alembic upgrade head
+   Pop-Location
+   ```
+
+3. Run each block in its own PowerShell tab. Start each tab in the repository root and leave all four tabs open while you use the app.
+
+   **API**
+
+   ```powershell
+   Set-Location backend
+   uv run --locked --env-file ../.env fastapi run --host 127.0.0.1 --port 8000
+   ```
+
+   **PDF extraction worker**
+
+   ```powershell
+   Set-Location backend
+   uv run --locked --env-file ../.env python -m document_worker
+   ```
+
+   **Document indexing worker**
+
+   ```powershell
+   Set-Location backend
+   uv run --locked --env-file ../.env python -m document_index_worker
+   ```
+
+   **Frontend**
+
+   ```powershell
+   Set-Location frontend
+   bun run dev --host 127.0.0.1 --port 3000 --strictPort
+   ```
+
+4. Open [Local Forge](http://127.0.0.1:3000). Open the [document API](http://127.0.0.1:3000/api/documents) to check that the frontend can reach the database through FastAPI. If you see `Document services are unavailable.`, check that Compose finished and that you started the API with `--env-file ../.env`. If a job stays pending, check the matching worker tab for errors.
+
+Ollama runs on the CPU in this setup. The first reply can take longer while the model loads.
 
 ### Enable local document metrics
 
@@ -62,14 +106,18 @@ Install Docker Desktop with Compose, uv, and Bun. uv uses the Python 3.14 versio
    docker compose -f compose.yaml -f compose.ingestion.yaml -f compose.metrics.yaml up -d --wait prometheus
    ```
 
-3. If the API and extraction worker are already running, press `Ctrl+C` in those two tabs. Start them with the commands in [Run PDF processing](#run-pdf-processing) so they read the updated `.env`.
+3. If the API and extraction worker are already running, press `Ctrl+C` in those two tabs. Start them with the commands in [step 3 of Start the app](#start-the-app) so they read the updated `.env`.
 4. Upload a PDF and wait for extraction to finish. After the next export, open the [Prometheus query UI](http://127.0.0.1:9090/query) and run `local_forge_extraction_duration_seconds_count`. See [Query local document metrics](#query-local-document-metrics) for the other series.
 
-To stop Prometheus, run the following command from the repository root. Docker keeps its metrics data in a named volume.
+### Stop the app
+
+Press `Ctrl+C` in the four app tabs. Then stop the containers from the repository root. Docker keeps your documents, database, and downloaded models.
 
 ```powershell
-docker compose -f compose.yaml -f compose.ingestion.yaml -f compose.metrics.yaml stop prometheus
+docker compose -f compose.yaml -f compose.ingestion.yaml stop
 ```
+
+If you enabled metrics, include `-f compose.metrics.yaml` before `stop` to stop Prometheus too. Docker keeps its metrics data in a named volume.
 
 ## Run PDF processing
 
@@ -172,7 +220,7 @@ docker compose up -d --wait ollama-inference
 docker compose exec ollama-inference ollama pull embeddinggemma:300m
 ```
 
-The Compose service disables Ollama cloud features. If you use a native Ollama server, set `OLLAMA_NO_CLOUD=1` before starting the server and run `ollama pull embeddinggemma:300m`. If Ollama uses a custom port, set `OLLAMA_EMBEDDING_BASE_URL` in `.env` to its loopback origin. Use the same pinned model digest for every indexing worker connected to the database. See [local embedding settings](backend/README.md#environment-variables).
+The Compose service disables Ollama cloud features. For GPU inference on Windows, use [native Ollama](https://docs.ollama.com/windows) and start Compose without `ollama-inference`. Set `OLLAMA_NO_CLOUD=1` before starting native Ollama, then run `ollama pull qwen3:4b` and `ollama pull embeddinggemma:300m` on the host. If Ollama uses a custom port, set `OLLAMA_BASE_URL` and `OLLAMA_EMBEDDING_BASE_URL` in `.env` to its loopback origin. Use the same pinned model digest for every indexing worker connected to the database. See [local embedding settings](backend/README.md#environment-variables).
 
 From `backend/` in another terminal, start the indexing worker.
 
@@ -201,7 +249,7 @@ curl.exe --fail http://127.0.0.1:8000/health
   curl.exe --fail-with-body --no-buffer -H "Content-Type: application/json" --data-binary '@-' http://127.0.0.1:8000/api/chat
 ```
 
-Cold starts can take longer while Ollama loads the model. When you finish, use `docker compose stop` to stop the services and keep their data.
+Cold starts can take longer while Ollama loads the model. When you finish, follow [Stop the app](#stop-the-app).
 
 ## Run the code checks
 

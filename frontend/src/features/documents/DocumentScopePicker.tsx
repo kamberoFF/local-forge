@@ -111,7 +111,7 @@ export default function DocumentScopePicker(props: {
       }}
     >
       <h2 ref={heading} id={headingId} tabindex="-1" class="text-lg font-bold">Choose PDFs to ask</h2>
-      <p class="mt-1 text-sm text-slate-700">Select up to {maxSelectedPdfs} ready PDFs for your next question.</p>
+      <p class="mt-1 text-sm text-slate-700">You can select up to {maxSelectedPdfs} PDFs per question.</p>
       <button type="button" class={`${buttonClass} mt-3`} onClick={() => close(allIndexedPdfs)}>Use all indexed PDFs</button>
       <Show when={unlisted().length}>
         <fieldset class="mt-4 min-w-0">
@@ -146,7 +146,9 @@ export default function DocumentScopePicker(props: {
         </Show>
       </fieldset>
       <div class="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-slate-200 pt-3">
-        <p role="status" class="mr-auto text-sm text-slate-700">{selected().length} of {maxSelectedPdfs} selected</p>
+        <p role="status" class="mr-auto text-sm text-slate-700">
+          {selected().length === 1 ? '1 PDF selected' : `${selected().length} PDFs selected`}
+        </p>
         <button ref={cancelButton} type="button" class={buttonClass} onClick={() => close()}>Cancel</button>
         <button type="button" class={buttonClass} disabled={!selected().length || !!unlisted().length} onClick={apply}>Use selected PDFs</button>
       </div>

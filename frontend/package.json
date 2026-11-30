@@ -32,6 +32,7 @@
     "@solidjs/meta": "^2.0.0",
     "@solidjs/router": "^2.0.0",
     "@solidjs/web": "^2.0.0",
+    "markdown-it": "^15.0.3",
     "solid-js": "^2.0.0"
   }
 }

@@ -2,6 +2,7 @@ import { Title } from '@solidjs/meta';
 import { useLocation, useNavigate } from '@solidjs/router';
 import { createEffect, createMemo, createSignal, createUniqueId, For, Match, onSettled, Show, Switch } from 'solid-js';
 
+import AnswerMarkdown from '../features/chat/AnswerMarkdown';
 import { useChat } from '../features/chat/chat-context';
 import { generationMessages, outcomeMessages } from '../features/chat/chat-feedback';
 import { turnScope } from '../features/chat/history';
@@ -190,7 +191,7 @@ function Turn(props: {
           <For each={props.turn.paragraphs} keyed={false}>
             {(paragraph, paragraphIndex) => (
               <div>
-                <p class="wrap-break-word whitespace-pre-wrap leading-relaxed">{paragraph().text}</p>
+                <AnswerMarkdown text={paragraph().text} />
                 <Show when={paragraph().citations.length}>
                   <ul class="mt-2 flex flex-wrap gap-2" aria-label="Sources">
                     <For each={paragraph().citations}>

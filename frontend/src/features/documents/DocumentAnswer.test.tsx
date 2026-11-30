@@ -387,6 +387,20 @@ test('selects a ready PDF beyond an empty page and sends its ID', async () => {
   })));
 });
 
+test('shows the selected count in a library of three ready PDFs', async () => {
+  stubApi(() => Response.json({ items: manyPdfs.slice(0, 3), next_cursor: null }));
+  const dialog = await openScope(renderApp());
+  const checkboxes = await dialog.findAllByRole('checkbox');
+  expect(checkboxes).toHaveLength(3);
+  const selection = dialog.getByRole('status');
+  expect(selection.textContent).toBe('0 PDFs selected');
+  for (const [index, checkbox] of checkboxes.entries()) {
+    fireEvent.click(checkbox);
+    const count = index + 1;
+    await waitFor(() => expect(selection.textContent).toBe(count === 1 ? '1 PDF selected' : `${count} PDFs selected`));
+  }
+});
+
 test('shows loading and retry feedback, limits selection to 20 PDFs, and cancels without applying', async () => {
   const delayed = Promise.withResolvers<Response>();
   let requested = false;
@@ -410,7 +424,8 @@ test('shows loading and retry feedback, limits selection to 20 PDFs, and cancels
     fireEvent.click(checkbox);
     await waitFor(() => expect(checkbox).toBeChecked());
   }
-  expect(dialog.getByText('20 of 20 selected')).toBeInTheDocument();
+  expect(dialog.getByText('You can select up to 20 PDFs per question.')).toBeInTheDocument();
+  expect(dialog.getByRole('status')).toHaveTextContent(/^20 PDFs selected$/);
   expect(checkboxes[20]).toBeDisabled();
   fireEvent.click(checkboxes[0]);
   await waitFor(() => expect(checkboxes[20]).toBeEnabled());
@@ -860,18 +875,34 @@ test('streams General chat in an empty library and restores its mode', async () 
       ],
     }),
   })));
-  await followUp.write({ type: 'delta', text: 'One' });
-  expect(await view.findByText('One')).toBeInTheDocument();
-  await followUp.write({ type: 'delta', text: ' two.' });
-  expect(await view.findByText('One two.')).toBeInTheDocument();
+  await followUp.write({ type: 'delta', text: '### Example\n\n1. Use **Python**.\n\n``' });
+  const followUpTurn = within(view.getByRole('article', { name: 'Where did I pick?' }));
+  expect(await followUpTurn.findByRole('heading', { name: 'Example', level: 3 })).toBeInTheDocument();
+  expect(followUpTurn.getByRole('listitem').querySelector('strong')).toHaveTextContent('Python');
+  await followUp.write({ type: 'delta', text: '`python\nif node:\n    return node' });
+  const answer = followUpTurn.getByRole('region', { name: 'Answer' });
+  await waitFor(() => expect(answer.querySelector('pre code')?.textContent).toBe('if node:\n    return node'));
+  await followUp.write({
+    type: 'delta',
+    text: '\n```\n\nUse `node`. [Example link](https://example.test)\n\n' +
+      '<b>raw HTML</b> [Blocked link](javascript:alert(1)) ![Image description](https://example.test/image.png)',
+  });
+  expect(await within(answer).findByRole('link', { name: 'Example link' })).toHaveAttribute('href', 'https://example.test');
+  expect(answer.querySelector('p code')).toHaveTextContent('node');
+  expect(answer).toHaveTextContent('<b>raw HTML</b>');
+  expect(answer).toHaveTextContent('Image description');
+  expect(answer.querySelector('b, img')).toBeNull();
+  expect(within(answer).queryByRole('link', { name: 'Blocked link' })).toBeNull();
   fireEvent.click(view.getByRole('button', { name: 'Stop' }));
   expect(await view.findByText('Answer stopped.')).toBeInTheDocument();
-  expect(view.getByText('One two.')).toBeInTheDocument();
+  expect(answer.querySelector('pre code')?.textContent).toBe('if node:\n    return node\n');
   expect(fetchDocument.mock.calls.filter(([path]) => path === '/api/chat')[1]?.[1].signal?.aborted).toBe(true);
 
   view.unmount();
   const restored = renderApp();
-  expect(await restored.findByText('One two.')).toBeInTheDocument();
+  const restoredTurn = within(await restored.findByRole('article', { name: 'Where did I pick?' }));
+  expect(restoredTurn.getByRole('region', { name: 'Answer' }).querySelector('pre code')?.textContent)
+    .toBe('if node:\n    return node\n');
   expect(restored.getByRole('button', { name: 'Send' })).toBeEnabled();
   expect(fetchDocument.mock.calls.every(([path]) => path !== '/api/documents/ask')).toBe(true);
 });
