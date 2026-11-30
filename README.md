@@ -4,6 +4,8 @@ Local Forge is a self-hosted document intelligence platform with asynchronous PD
 
 ## Start local development
 
+Prometheus and document metrics are off by default. To collect metrics on this run, follow [Enable local document metrics](#enable-local-document-metrics) before starting the API and extraction worker.
+
 Install Docker Desktop with Compose, uv, and Bun. uv uses the Python 3.14 version declared in `backend/.python-version`.
 
 1. Start Docker Desktop. From the repository root, copy the environment template if you need a `.env` file.
@@ -42,6 +44,32 @@ Install Docker Desktop with Compose, uv, and Bun. uv uses the Python 3.14 versio
    ```
 
    Vite prints the frontend URL, usually `http://localhost:3000`.
+
+### Enable local document metrics
+
+1. Open `.env` in the repository root and add these settings. If you copied `.env.example`, uncomment the existing lines.
+
+   ```dotenv
+   LOCAL_FORGE_OTLP_METRICS_ENDPOINT=http://127.0.0.1:9090/api/v1/otlp/v1/metrics
+   LOCAL_FORGE_BACKLOG_OBSERVER_ENABLED=true
+   ```
+
+   The endpoint enables upload and extraction metrics. The second setting also enables [extraction backlog metrics](#extraction-backlog) in the API. If you set `PROMETHEUS_PORT` in `.env`, replace `9090` with that port in the endpoint and UI address.
+
+2. With Docker Desktop running, start Prometheus from the repository root.
+
+   ```powershell
+   docker compose -f compose.yaml -f compose.ingestion.yaml -f compose.metrics.yaml up -d --wait prometheus
+   ```
+
+3. If the API and extraction worker are already running, press `Ctrl+C` in those two tabs. Start them with the commands in [Run PDF processing](#run-pdf-processing) so they read the updated `.env`.
+4. Upload a PDF and wait for extraction to finish. After the next export, open the [Prometheus query UI](http://127.0.0.1:9090/query) and run `local_forge_extraction_duration_seconds_count`. See [Query local document metrics](#query-local-document-metrics) for the other series.
+
+To stop Prometheus, run the following command from the repository root. Docker keeps its metrics data in a named volume.
+
+```powershell
+docker compose -f compose.yaml -f compose.ingestion.yaml -f compose.metrics.yaml stop prometheus
+```
 
 ## Run PDF processing
 
@@ -102,15 +130,7 @@ uv run --locked --env-file ../integration.env pytest tests/test_document_index_w
 Remove-Item Env:DOCUMENTS_RUN_INDEX_WORKER_INTEGRATION
 ```
 
-## Enable local document metrics
-
-From the repository root, start Prometheus on loopback.
-
-```powershell
-docker compose -f compose.yaml -f compose.metrics.yaml up -d prometheus
-```
-
-Set `LOCAL_FORGE_OTLP_METRICS_ENDPOINT=http://127.0.0.1:9090/api/v1/otlp/v1/metrics` and `LOCAL_FORGE_BACKLOG_OBSERVER_ENABLED=true` in `.env`, then restart the API and extraction worker. If you set `PROMETHEUS_PORT`, use the same port in the endpoint. Metrics are off by default.
+## Query local document metrics
 
 Each process exports cumulative observations every five seconds by default. Set `LOCAL_FORGE_METRICS_EXPORT_INTERVAL_SECONDS` to change the interval. Each export has a two-second timeout and runs in the background. Prometheus can go offline while the API and worker continue processing documents.
 
