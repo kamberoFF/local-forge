@@ -10,7 +10,7 @@ With Chrome installed, run this command from `backend/`. Set `--origin` to the i
 uv run --locked --with playwright==1.65.2 python -m verification.check_release_browser
 ```
 
-Add `--live` to send the scoped answer request to Ollama. The default supplies a controlled streamed reply and uses the running API for upload, extraction, indexing, the full PDF reader, and source previews. For a cold CPU run, make a general chat request to warm the model before running the live check.
+Add `--live` to send the scoped answer request to Ollama. The default supplies a controlled streamed reply and uses the running API for upload, extraction, indexing, the full PDF reader, and source previews. If model loading on CPU hits the default deadline, use the [Ollama timeout settings](../backend/README.md#environment-variables) or a local GPU runner.
 
 The desktop check opens upload from an empty Ask PDFs screen, jumps between extracted pages, examines an actual extraction failure in Activity, submits a question scoped to two PDFs, and opens and closes its highlighted source. The mobile check reloads the direct source link, changes themes, opens the keyboard-accessible sidebar, and copies a streamed Markdown answer with a table and code block.
 
