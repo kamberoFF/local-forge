@@ -66,6 +66,8 @@
   --color-warning: light-dark(#6e511f, #f0cb86);
   --color-warning-soft: light-dark(#f7edda, #3d3221);
   --color-danger: light-dark(#852f2c, #ffb5aa);
+  --color-danger-hover: light-dark(#69221f, #ffd0c9);
+  --color-on-danger: light-dark(#fff9f7, #381513);
   --color-danger-soft: light-dark(#f8e6e1, #482c29);
   --color-highlight: light-dark(#f6dea5, #624b28);
   --color-code: light-dark(#302923, #171513);

@@ -2,8 +2,8 @@ import { useNavigate } from '@solidjs/router';
 import { createEffect, createSignal, Show } from 'solid-js';
 
 import { paths } from '../../router';
+import { confirmDangerClass, dangerActionClass } from '../../ui-actions';
 import { useChat } from '../chat/chat-context';
-import { askModeHref } from '../chat/chat-navigation';
 import { getExtractionUrl } from './api';
 import type { DocumentStatus } from './api';
 import DocumentCollection from './DocumentCollection';
@@ -62,7 +62,7 @@ export default function DocumentUpload() {
   function askDocument(document: DocumentStatus) {
     chat.newChat('pdfs');
     chat.setScope({ kind: 'selected', documents: [{ document_id: document.document_id, filename: document.filename }] });
-    void navigate(askModeHref('pdfs'));
+    void navigate(paths.ask());
   }
 
   return (
@@ -115,7 +115,7 @@ export default function DocumentUpload() {
                           onClick={() => askDocument(complete())}>Ask about this PDF</button>
                       </Show>
                       <div class="flex flex-wrap gap-x-4 gap-y-2 text-sm font-semibold text-accent">
-                        <a class="underline underline-offset-2" href={paths.documents(complete().document_id).pages(1)}>Open PDF preview</a>
+                        <a class="underline underline-offset-2" href={paths.documents(complete().document_id)}>Open PDF preview</a>
                         <a class="underline underline-offset-2" href={getExtractionUrl(complete().document_id)} rel="external">Open extraction JSON</a>
                       </div>
                       <Show when={!complete().index}>
@@ -137,9 +137,9 @@ export default function DocumentUpload() {
                     Investigate in Activity
                   </button>
                 </Show>
-                <div class="border-t border-line pt-2">
+                <div class="border-t border-line pt-3">
                   <button type="button" ref={deleteTrigger}
-                    class={`${quietActionClass} -ml-2.5 text-danger hover:bg-danger-soft`}
+                    class={dangerActionClass}
                     disabled={workspace.deletionFeedback() === 'submitting'}
                     onClick={() => {
                       setConfirmation(current());
@@ -192,7 +192,7 @@ export default function DocumentUpload() {
         </p>
         <div class="mt-5 flex flex-wrap justify-end gap-2">
           <button type="button" ref={cancelButton} class={actionClass} onClick={cancelConfirmation}>Cancel</button>
-          <button type="button" class={`${actionClass} text-danger hover:bg-danger-soft`}
+          <button type="button" class={confirmDangerClass}
             onClick={() => {
               const target = confirmation();
               if (!target) return;

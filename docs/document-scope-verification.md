@@ -12,14 +12,14 @@ After deleting a selected PDF, the next Ask PDFs turn showed **Your selected PDF
 
 ## Archived retrieval comparison
 
-The comparison used the same API at `15e056c`, PostgreSQL snapshot, and Ollama instance for both requests in each pair. The fixture had 52 indexed PDFs and 10,000 revision-1 chunks. Each scoped query selected the PDF containing the authored passage. Those two PDF choices each had two published chunks. The unanswerable control selected **Archive handbook.pdf** and sits outside the recall denominator. Each candidate pair used the same pinned question embedding and the production 20-candidate limit per branch, reciprocal rank fusion with `k=60`, and five returned passages. [Original fixture manifest](retrieval-baseline/manifest.json) · [Archived baseline and question set](retrieval-verification.md#recorded-candidate-recall)
+The comparison used the same API at `b9176f3`, PostgreSQL snapshot, and Ollama instance for both requests in each pair. The fixture had 52 indexed PDFs and 10,000 revision-1 chunks. Each scoped query selected the PDF containing the authored passage. Those two PDF choices each had two published chunks. The unanswerable control selected **Archive handbook.pdf** and sits outside the recall denominator. Each candidate pair used the same pinned question embedding and the production 20-candidate limit per branch, reciprocal rank fusion with `k=60`, and five returned passages. [Original fixture manifest](retrieval-baseline/manifest.json) · [Archived baseline and question set](retrieval-verification.md#recorded-candidate-recall)
 
 | Search scope | Lexical pool | Vector pool | Either pool | Fused top five |
 | --- | ---: | ---: | ---: | ---: |
 | All indexed PDFs | 8/13 | 0/13 | 8/13 | 8/13 |
 | Selected PDF | 10/13 | 13/13 | 13/13 | 13/13 |
 
-An unscoped replay before the milestone at `b4e1796` also returned 8/13 in the candidate pool and fused top five. The selected vector branch recovered all five earlier misses, including the documented terrapin paraphrase. Every scoped expected passage was in the selected set by construction. These recall figures describe the synthetic prompts with the correct PDF already known. [Candidate ranks and warm request samples](document-scope-baseline/paired.jsonl)
+An unscoped replay before the milestone at `b41e53f` also returned 8/13 in the candidate pool and fused top five. The selected vector branch recovered all five earlier misses, including the documented terrapin paraphrase. Every scoped expected passage was in the selected set by construction. These recall figures describe the synthetic prompts with the correct PDF already known. [Candidate ranks and warm request samples](document-scope-baseline/paired.jsonl)
 
 ### Time to first validated paragraph
 
@@ -49,6 +49,8 @@ The replay captured `EXPLAIN (ANALYZE, BUFFERS)` through `DocumentRetrieval.expl
 | Bulgarian cabinet | 0.581 | 0.170 | 0.109 | 0.113 |
 
 ## Reproduce against an isolated stack
+
+Use the document scope revision `b872afa` for the browser journey below. For the later UI, use the [current workspace check](release-verification.md#browser-checks).
 
 The recorded host ran Windows 11 build 26300 with a Ryzen 7 7735HS, 16 logical processors, 16 GB RAM, and an RTX 4050 Laptop GPU with 6,141 MiB VRAM and driver 616.92. Docker Engine was 29.9.3. The archive used PostgreSQL 17.12, pgvector 0.8.7, and native Ollama 0.40.16 with Vulkan, cloud disabled, and `OLLAMA_NUM_PARALLEL=1`. Compare the model digests and manifest SHA-256 with the environment record in the paired samples.
 

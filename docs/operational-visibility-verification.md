@@ -118,9 +118,9 @@ Use a fresh Compose project and schema for each revision. Start PostgreSQL, MinI
 Set `$timing` to the absolute path of the script in this checkout. Run it from `backend` in each revision. It starts one API and one extraction worker, then stops both. [Timing script](../backend/verification/measure_operational_visibility.py)
 
 ```powershell
-# From revision a86c551
+# From revision d4add88
 uv run --locked --env-file ../baseline.env python $timing baseline.json --port 18093
-# From revision 1a12c74
+# From revision 7c2c902
 uv run --locked --env-file ../enabled.env python $timing enabled.json --port 18093 --prometheus-port 29092 --export-tail-seconds 7
 ```
 
@@ -132,8 +132,8 @@ The host ran Windows 11 on an AMD Ryzen 7 7735HS with Python 3.14.6. Docker Desk
 
 | Revision | Upload median | Upload p95 | Terminal median | Terminal p95 |
 | --- | ---: | ---: | ---: | ---: |
-| `a86c551` | 25.280 ms | 186.431 ms | 1,350.299 ms | 1,623.420 ms |
-| `1a12c74` | 24.721 ms | 151.114 ms | 1,378.502 ms | 1,824.449 ms |
+| `d4add88` | 25.280 ms | 186.431 ms | 1,350.299 ms | 1,623.420 ms |
+| `7c2c902` | 24.721 ms | 151.114 ms | 1,378.502 ms | 1,824.449 ms |
 
 Each run accepted and completed 30 documents, with zero failed uploads and zero failed status polls. The enabled upload and extraction histograms each counted 30 observations. The accepted handler durations totaled 0.716 s against 1.171 s of client upload durations. The completed extraction durations totaled 40.702 s against 43.199 s on the client, whose timer also includes time before reservation and after the terminal commit. One run per revision establishes a local baseline. A comparison against a numeric target needs repeated runs.
 

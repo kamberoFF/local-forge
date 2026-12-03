@@ -1,10 +1,52 @@
 # Local Forge
 
-Local Forge is a self-hosted document intelligence platform with asynchronous PDF processing and a FastAPI endpoint that streams local chat replies from Ollama. See the [roadmap](docs/ROADMAP.md) for milestone status and architecture decisions.
+Local Forge is a local document workspace. Upload PDFs, wait for extraction and indexing, then ask questions across the library or a selected set of files. Each cited answer links back to a highlighted passage on the original page. General chat uses the same local Ollama server.
+
+## Run a demo
+
+Install Docker with Compose, [uv](https://docs.astral.sh/uv/getting-started/installation/), and [Bun](https://bun.sh/docs/installation). Start Docker, then run one of these commands from the repository root.
+
+```powershell
+.\scripts\local-forge.ps1 start
+```
+
+```bash
+bash scripts/local-forge.sh start
+```
+
+Open `http://127.0.0.1:3000` after the launcher reports that Local Forge is ready. Upload a PDF with selectable text and choose **Ask about this PDF** when it reaches **Ready to ask**. Ask about a specific fact in that document and open its citation.
+
+On the first run, the launcher creates `.env` with random local passwords, installs dependencies from the lockfiles, starts Compose, downloads missing Ollama models, and applies the database migrations. It checks both worker subscriptions and confirms that the frontend can reach the document API. The Compose Ollama service uses the CPU. Model downloads and cold answers can take time.
+
+- Run `status` in a second terminal to see the startup stage and log directory. Each attempt writes separate logs under `.local-forge/logs/`.
+- Run `setup` to generate the local environment and install dependencies before starting the services.
+- Press **Ctrl+C** or run `stop` to shut down the app processes. Run `stop --infra` to stop the checkout's Compose services too. The volumes retain your documents, database, and models.
+- If port 8000 or 3000 is taken, pass `start --api-port 8001 --ui-port 3001` or choose other free ports. Set the infrastructure ports in `.env` before first start if they are taken.
+- If you already run Ollama locally, add `--native-ollama` to `start`. Pull the chat and embedding models into that server first. Set both Ollama origins in `.env` if it listens on another port. See [local embeddings](backend/README.md#local-embeddings).
+
+Use the same script for each command. For example, run `bash scripts/local-forge.sh status` on Linux. For a second checkout, set a distinct `LOCAL_FORGE_PROJECT` and choose distinct infrastructure and application ports. Keep the `.env` that initialized the Compose volumes.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    UI[SolidJS workspace] --> API[FastAPI]
+    API --> Originals[MinIO originals]
+    API --> State[PostgreSQL and pgvector]
+    Workers[Extraction and indexing workers] <--> Queue[RabbitMQ]
+    Workers --> Originals
+    Workers --> State
+    Workers --> Ollama[Local Ollama]
+    API --> Ollama
+```
+
+PostgreSQL owns ingestion state. RabbitMQ delivers jobs to workers that can recover interrupted attempts. Retrieval combines vector similarity and full-text search, and the answer stream preserves page and passage references. The [roadmap](docs/ROADMAP.md) links to the reliability tests and recorded retrieval, citation, and deletion checks.
+
+The supported demo runs on loopback for one local operator. The API has no authentication. See the [repository license policy](#repository-license) for reuse terms.
 
 ## Start local development
 
-Use Windows PowerShell from the repository root, the folder containing `compose.yaml`. This setup runs the full app with PDF extraction, indexing, and local Ollama models.
+Use Windows PowerShell from the repository root, the folder containing `compose.yaml`. The manual commands below are useful when you want to run the API or workers in separate terminals.
 
 ### First start
 
@@ -145,7 +187,7 @@ From `backend/` in a separate terminal, start the worker.
 uv run --locked --env-file ../.env python -m document_worker
 ```
 
-Start the frontend and upload a PDF on the home route. Keep the resulting URL to revisit that document's status. Vite proxies `/api` to FastAPI. Set `VITE_API_PROXY_TARGET` before starting Vite if FastAPI uses a different address. For a static deployment, route `/api` to FastAPI on the frontend's origin.
+Start the frontend and upload a PDF on the home route. Keep the resulting URL to revisit that document's status. Vite proxies `/api` to FastAPI. Set `VITE_API_PROXY_TARGET` before starting Vite if FastAPI uses a different address. If you serve a static build, send navigation requests such as `/ask` and citation links to `dist/client/index.html`, and route `/api` to FastAPI on the same origin. Browser chat needs a secure context, which HTTPS and loopback provide.
 
 Run integration tests against a dedicated Compose project with its own volumes and ports. From the repository root, create an ignored `integration.env` from `.env.example` and set independent passwords and host ports. Keep development workers connected to the development stack.
 
@@ -269,3 +311,7 @@ bun run typecheck
 bun run test --run
 bun run build
 ```
+
+## Repository license
+
+The Local Forge source is available for review. The project grants no general license to reuse, modify, or redistribute its original code. Bundled third-party material retains its own licenses. [Outfit](frontend/public/fonts/outfit-OFL.txt) · [Work Sans](frontend/public/fonts/work-sans-OFL.txt) · [SolidJS documentation excerpt](docs/licenses/solidjs-MIT.txt)

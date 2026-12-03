@@ -36,7 +36,7 @@ All ten uploads reached search readiness and their originals were removed. The r
 
 ## Answer latency on the archived corpus
 
-The comparison used the same PostgreSQL snapshot of 52 PDFs and 10,000 published chunks, the same local Ollama 0.40.16 server, and API checkouts at `3996c87` and `f15c56b`. The host ran Windows 11 Pro N build 26300 on a Ryzen 7 7735HS with 16 GB RAM and an RTX 4050 Laptop GPU. Docker Engine was 29.9.3. Ollama ran on the host with Vulkan, a single parallel request, and an 8,192-token Qwen3 context. The archived MinIO and PostgreSQL volumes were copied for the run.
+The comparison used the same PostgreSQL snapshot of 52 PDFs and 10,000 published chunks, the same local Ollama 0.40.16 server, and API checkouts at `dd93616` and `fc85964`. The host ran Windows 11 Pro N build 26300 on a Ryzen 7 7735HS with 16 GB RAM and an RTX 4050 Laptop GPU. Docker Engine was 29.9.3. Ollama ran on the host with Vulkan, a single parallel request, and an 8,192-token Qwen3 context. The archived MinIO and PostgreSQL volumes were copied for the run.
 
 The script timed the first validated NDJSON paragraph from the HTTP request start. It rotated the serial order of the three warm cases. Each successful result contained the expected 73-day interval and cited page 1 of **Archive handbook.pdf**. With ten warm samples, nearest-rank p95 is the maximum. The cold samples unloaded both models first while leaving the other services running.
 
@@ -58,6 +58,8 @@ The prior API returns HTTP 422 for the history payload. Its fully specified stan
 - All 59 frontend tests passed. Oxlint, TypeScript, and the production Vite build passed.
 
 ## Rerun the checks
+
+Use the workspace revision `b41e53f` for the browser selectors in these historical checks. Use the [current workspace check](release-verification.md#browser-checks) for the later UI.
 
 Start the [isolated retrieval stack](retrieval-verification.md#start-the-isolated-stack). Apply Alembic and start the API, extraction worker, and index worker. Point Vite at the API with `VITE_API_PROXY_TARGET`. The examples use API port 18088 and frontend port 13072.
 

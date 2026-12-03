@@ -31,10 +31,10 @@ Create a detached checkout of the pre-indexing worker, then point pytest at that
 
 ```powershell
 $legacy = Join-Path $env:TEMP 'local-forge-pre-indexing'
-git worktree add --detach $legacy 6dcc2e0
+git worktree add --detach $legacy b979cd8
 $env:INDEX_VERIFICATION_LEGACY_BACKEND = Join-Path $legacy 'backend'
 $revisionOne = Join-Path $env:TEMP 'local-forge-chunking-revision-one'
-git worktree add --detach $revisionOne e768343
+git worktree add --detach $revisionOne f84b72a
 $env:INDEX_VERIFICATION_REVISION_ONE_BACKEND = Join-Path $revisionOne 'backend'
 $env:INDEX_VERIFICATION_RABBITMQ_CONTAINER = docker compose @verifyCompose ps -q rabbitmq
 $env:INDEX_VERIFICATION_OLLAMA_CONTROL = 'C:\path\to\control-test-ollama.ps1'

@@ -1,0 +1,50 @@
+name: Code checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - name: Check the backend
+        shell: bash
+        working-directory: backend
+        run: |
+          uv sync --locked
+          uv run --locked ruff check . ../scripts
+          uv run --locked ruff format --check . ../scripts
+          uv run --locked alembic heads
+          uv run --locked pytest
+      - name: Check the frontend
+        shell: bash
+        working-directory: frontend
+        run: |
+          bun install --frozen-lockfile
+          bun run lint
+          bun run typecheck
+          bun run test --run
+          bun run build
+      - name: Check the PowerShell launcher
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/local-forge.ps1 status
+      - name: Check the Bash launcher
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/local-forge.sh status

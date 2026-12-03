@@ -10,7 +10,6 @@
     "lint": "oxlint src",
     "typecheck": "tsc --noEmit"
   },
-  "license": "MIT",
   "devDependencies": {
     "@solidjs/diagnostics": "^2.0.0",
     "@solidjs/testing-library": "^1.0.0-rc.2",

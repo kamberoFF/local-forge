@@ -1,4 +1,10 @@
 .vscode/
 *.env
+.env.*
 !*.env.example
 __pycache__/
+/.local-forge/
+/.scratch/
+/.agents/
+/skills-lock.json
+/docs/project-comparison.md

@@ -185,7 +185,7 @@ export default function Activity() {
             <span aria-hidden="true" class={['absolute -top-0.5 -right-1 size-2 rounded-full border border-panel', { 'bg-danger': hasAttention(), 'bg-accent': !hasAttention() }]} />
           </Show>
         </span>
-        Activity
+        <span class="sr-only sm:not-sr-only">Activity</span>
       </button>
       <p role="status" class="sr-only">
         {uploadActive() ? `${uploadFilename(uploads.phase())}. ${uploadLabel(uploads.phase())}.` : ''}
@@ -207,7 +207,9 @@ export default function Activity() {
               </div>
             </Show>
             <Show when={!workspace.loadingCollection() && !workspace.collectionError() && !workspace.collectionRefreshError() && !uploadActive() && !entries().length}>
-              <p class="text-sm text-muted">No uploads or documents need attention.</p>
+              <p class="text-sm text-muted">
+                {workspace.page().next_cursor === null ? 'No uploads or documents need attention.' : 'No activity in the documents loaded so far.'}
+              </p>
             </Show>
             <Show when={uploadActive() || entries().length}>
               <ul class="divide-y divide-line border-y border-line">

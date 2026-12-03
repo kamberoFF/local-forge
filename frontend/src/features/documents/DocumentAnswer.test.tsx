@@ -581,7 +581,7 @@ test('gates Ask PDFs on library readiness and marks the last status stale after 
   const view = renderApp();
   const submit = await view.findByRole('button', { name: 'Send' });
   fireEvent.input(view.getByRole('textbox', { name: 'Question' }), { target: { value: 'Check readiness' } });
-  expect(await view.findByRole('link', { name: 'Upload a PDF' })).toHaveAttribute('href', '/#upload-heading');
+  await view.findByRole('button', { name: 'Upload a PDF' });
   expect(submit).toBeDisabled();
   expect(await view.findByText('PDFs are being prepared for search.', {}, { timeout: 6500 })).toBeInTheDocument();
   expect(submit).toBeDisabled();
@@ -596,6 +596,19 @@ test('gates Ask PDFs on library readiness and marks the last status stale after 
   await waitFor(() => expect(submit).toBeEnabled());
   expect(fetchDocument.mock.calls.every(([path]) => path === '/api/documents/readiness')).toBe(true);
 }, 25_000);
+
+test('opens the upload dialog from the empty Ask PDFs screen', async () => {
+  stubApi(() => Response.json({ max_upload_bytes: 4096, max_pages: 10 }), () => Response.json({ status: 'empty' }));
+  const view = renderApp();
+  const upload = await view.findByRole('button', { name: 'Upload a PDF' });
+  upload.focus();
+  fireEvent.click(upload);
+  const dialog = within(await view.findByRole('dialog', { name: 'Upload a PDF' }));
+  expect(dialog.getByLabelText('PDF file')).toBeVisible();
+  fireEvent.click(dialog.getByRole('button', { name: 'Close' }));
+  expect(upload).toHaveFocus();
+  expect(window.location.pathname).toBe('/ask');
+});
 
 test('renders each complete cited paragraph during streaming and keeps labels inert', async () => {
   const narrowed = { ...citation, highlight_start_offset: 6, highlight_end_offset: 21 };
@@ -798,14 +811,7 @@ test('ignores a response that arrives after its turn has started a retry', async
 });
 
 function openDeleteChat(view: ReturnType<typeof renderApp>) {
-  const dialog = view.container.querySelector('dialog[aria-labelledby="delete-chat-heading"]');
-  if (dialog instanceof HTMLDialogElement && typeof dialog.showModal !== 'function') {
-    Object.defineProperties(dialog, {
-      showModal: { value: () => { dialog.open = true; } },
-      close: { value: () => { dialog.open = false; } },
-    });
-  }
-  fireEvent.click(view.getByRole('button', { name: 'Delete' }));
+  fireEvent.click(view.getByRole('button', { name: /^Delete chat: / }));
   return view.findByRole('dialog', { name: 'Delete chat?' });
 }
 
@@ -818,13 +824,13 @@ test('deleting an answering chat aborts it and removes its saved history', async
   expect(await view.findByText(paragraph.text)).toBeInTheDocument();
   const dialog = await openDeleteChat(view);
   fireEvent.click(within(dialog).getByRole('button', { name: 'Delete chat' }));
-  await waitFor(() => expect(view.queryByRole('button', { name: /Delete this chat/ })).toBeNull());
+  await waitFor(() => expect(view.queryByRole('button', { name: /^Delete this chat(?: Answering)?$/ })).toBeNull());
   expect(fetchDocument.mock.calls.find(([path]) => path === '/api/documents/ask')?.[1].signal?.aborted).toBe(true);
   view.unmount();
 
   const restored = renderApp();
   await waitFor(() => expect(restored.getByRole('button', { name: 'New chat' })).toBeEnabled());
-  expect(restored.queryByRole('button', { name: /Delete this chat/ })).toBeNull();
+  expect(restored.queryByRole('button', { name: /^Delete this chat(?: Answering)?$/ })).toBeNull();
   expect(restored.queryByText(paragraph.text)).toBeNull();
 });
 
@@ -849,7 +855,7 @@ test('keeps the editor during composition and only sends with an unmodified Ente
   const stream = answerStream();
   const fetchDocument = stubApi(() => stream.response);
   const view = renderApp('/ask?mode=general');
-  await view.findByRole('heading', { name: 'General chat', level: 1 });
+  await view.findByRole('heading', { name: 'What can I help with?', level: 1 });
   const question = view.getByRole('textbox', { name: 'Question' });
   const send = view.getByRole('button', { name: 'Send' });
   expect(send).toBeDisabled();
@@ -921,9 +927,9 @@ test('streams General chat in an empty library and restores its mode', async () 
   vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { clipboard: { writeText } }));
   const fetchDocument = stubApi(() => attempts.shift() ?? Response.error(), () => Response.json({ status: 'empty' }));
   const view = renderApp();
-  await view.findByRole('link', { name: 'Upload a PDF' });
+  await view.findByRole('button', { name: 'Upload a PDF' });
   fireEvent.change(view.getByRole('combobox', { name: 'Chat mode' }), { target: { value: 'general' } });
-  await view.findByRole('heading', { name: 'General chat', level: 1 });
+  await view.findByRole('heading', { name: 'What can I help with?', level: 1 });
   fireEvent.input(view.getByRole('textbox', { name: 'Question' }), { target: { value: 'General question' } });
   const send = await view.findByRole('button', { name: 'Send' });
   await waitFor(() => expect(send).toBeEnabled());
@@ -1068,6 +1074,52 @@ test.each([
   expect(fetchDocument.mock.calls.map(([path]) => path)).toEqual([`/api${sourcePath}/preview`, pageTextPath]);
 });
 
+test('reads PDF pages and extracted text in independent panes and returns to document details', async () => {
+  const mockApi = stubApi((path) => {
+    if (path === `/api/documents/${documentId}/extraction`) {
+      return Response.json({
+        filename: 'Library hours.pdf',
+        pages: [
+          { page_number: 1, text: 'Weekday hours' },
+          { page_number: 2, text: 'Weekend hours' },
+          { page_number: 3, text: '' },
+        ],
+      });
+    }
+    return new Response('page raster', { headers: { 'Content-Type': 'image/png' } });
+  });
+  vi.stubGlobal('URL', Object.assign(class extends URL {}, {
+    createObjectURL: () => 'blob:reader-preview',
+    revokeObjectURL: vi.fn(),
+  }));
+  const view = renderApp(`/documents/${documentId}`);
+
+  expect(await view.findByRole('heading', { name: 'Library hours.pdf' })).toBeVisible();
+  const pdf = within(view.getByRole('region', { name: 'PDF pages' }));
+  const text = within(view.getByRole('region', { name: 'Extracted text' }));
+  expect(text.getByText('Weekday hours')).toBeVisible();
+  expect(text.getByText('Weekend hours')).toBeVisible();
+  expect(text.getByText('No text was extracted from this page.')).toBeVisible();
+  expect(await pdf.findByRole('img', { name: 'Original PDF page 1' })).toBeVisible();
+  expect(pdf.queryByRole('img', { name: 'Original PDF page 3' })).toBeNull();
+
+  const pdfPicker = view.getByRole('combobox', { name: 'Jump to PDF page' });
+  const textPicker = view.getByRole('combobox', { name: 'Jump to extracted text page' });
+  fireEvent.change(pdfPicker, { target: { value: '3' } });
+  expect(pdf.getByRole('region', { name: 'Page 3' })).toHaveFocus();
+  expect(textPicker).toHaveValue('1');
+  expect(await pdf.findByRole('img', { name: 'Original PDF page 3' })).toBeVisible();
+  fireEvent.change(textPicker, { target: { value: '2' } });
+  expect(text.getByRole('region', { name: 'Page 2' })).toHaveFocus();
+  expect(pdfPicker).toHaveValue('3');
+  expect(view.getByRole('link', { name: 'Back to Documents' })).toHaveAttribute('href', `/?document=${documentId}`);
+  expect(mockApi.mock.calls.map(([path]) => path)).toEqual([
+    `/api/documents/${documentId}/extraction`,
+    `/api/documents/${documentId}/pages/1/preview`,
+    `/api/documents/${documentId}/pages/3/preview`,
+  ]);
+});
+
 test.each([true, false])('reports a failed ranged preview when text availability is %s', async (textAvailable) => {
   stubApi((path) => path === pageTextPath && textAvailable
     ? Response.json({ page_number: 2, text: sourceText })
@@ -1097,7 +1149,8 @@ test('retries the same highlighted preview and keeps the route back to the answe
     createObjectURL: () => 'blob:marked-preview',
     revokeObjectURL: vi.fn(),
   }));
-  const view = renderApp(`${sourcePath}?start=7&end=22`);
+  const context = new URLSearchParams({ chat: documentId, citation: 'citation-turn-1' });
+  const view = renderApp(`${sourcePath}?start=7&end=22#${context}`);
   const retry = await view.findByRole('button', { name: 'Retry preview' });
   expect(view.getByRole('alert')).toHaveTextContent('Page preview unavailable.');
   retry.focus();
@@ -1106,7 +1159,8 @@ test('retries the same highlighted preview and keeps the route back to the answe
   expect(image).toHaveAttribute('src', 'blob:marked-preview');
   await waitFor(() => expect(image).toHaveAccessibleDescription('<b>evidence</b>'));
   expect(view.getByRole('heading', { name: 'Page 2' })).toHaveFocus();
-  expect(view.getByRole('link', { name: 'Back to conversation' })).toHaveAttribute('href', '/ask#conversation-transcript');
+  expect(view.getByRole('link', { name: 'Back to conversation' })).toHaveAttribute('href', `/ask?chat=${documentId}#citation-turn-1`);
+  expect(view.getByRole('link', { name: 'Open full PDF' })).toHaveAttribute('href', `/documents/${documentId}?page=2#${context}`);
 });
 
 test('reports a deleted source as unavailable', async () => {

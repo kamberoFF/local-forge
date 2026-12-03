@@ -111,14 +111,10 @@ function createWorkspace() {
     });
   }
 
-  function openMode(mode: ChatMode, recentId?: string) {
+  function newChat(mode: ChatMode = 'pdfs') {
     setScope(undefined);
     setDraftMode(mode);
-    changeSelection(recentId);
-  }
-
-  function newChat(mode: ChatMode = 'pdfs') {
-    openMode(mode);
+    changeSelection(undefined);
   }
 
   async function rename(id: string, title: string) {
@@ -284,7 +280,7 @@ function createWorkspace() {
 
   return {
     chats, selected, selectedId, loading, storageError, active, stage, generation,
-    mode, openMode, setDraftMode, editorId, draftText, saveDraft, composerScope, setScope, newChat, select, rename, remove,
+    mode, setDraftMode, editorId, draftText, saveDraft, composerScope, setScope, newChat, select, rename, remove,
     submit, stop, retry,
   };
 }

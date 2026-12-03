@@ -41,7 +41,7 @@ For the Bulgarian cabinet question, both revisions ranked the expected passage f
 
 A read-only check on the separate 10,000-chunk snapshot applied revision 2 to the saved text of all 52 PDFs. Every PDF kept its original chunk count. The current Ask endpoint searched the published revision 1 chunks in that snapshot. All four answerable archive questions cited their expected sources. The Neptune question returned `insufficient_evidence`.
 
-Use the [isolated stack setup](indexing-verification.md#start-an-isolated-stack) and run the boundary test from `backend/` with `DOCUMENTS_RUN_INDEX_END_TO_END=1`. The test prints the saved page hashes, published ranges, retrieval ranks, and citation coverage. To repeat the baseline, set `INDEX_VERIFICATION_REVISION_ONE_BACKEND` to the `backend/` directory of a checkout at `e768343` before running the same command.
+Use the [isolated stack setup](indexing-verification.md#start-an-isolated-stack) and run the boundary test from `backend/` with `DOCUMENTS_RUN_INDEX_END_TO_END=1`. The test prints the saved page hashes, published ranges, retrieval ranks, and citation coverage. To repeat the baseline, set `INDEX_VERIFICATION_REVISION_ONE_BACKEND` to the `backend/` directory of a checkout at `f84b72a` before running the same command.
 
 ```powershell
 uv run --locked --env-file ../integration.env pytest -q -s tests/test_indexing_end_to_end.py::test_boundary_pdf_indexing_and_ask
@@ -49,7 +49,7 @@ uv run --locked --env-file ../integration.env pytest -q -s tests/test_indexing_e
 
 ## Latency measurement
 
-The November 25, 2026 comparison used the original 10,000-chunk snapshot and the same host for both runs. The prior API ran at `305a4f2`. All 52 archived original PDF hashes matched the fixture. Each run rotated the identifier, Terrapin paraphrase, and Bulgarian questions through 30 serial warm trials. A cold trial preceded each block of 10. Cold means both Ollama models had unloaded. PostgreSQL, MinIO, filesystem caches, and the GPU driver stayed warm. [Original fixture and procedure](retrieval-verification.md), [prior same-host samples](retrieval-baseline/citation-prior-latency.jsonl), [highlighted samples](retrieval-baseline/citation-highlighted-latency.jsonl)
+The November 25, 2026 comparison used the original 10,000-chunk snapshot and the same host for both runs. The prior API ran at `9ce2e3f`. All 52 archived original PDF hashes matched the fixture. Each run rotated the identifier, Terrapin paraphrase, and Bulgarian questions through 30 serial warm trials. A cold trial preceded each block of 10. Cold means both Ollama models had unloaded. PostgreSQL, MinIO, filesystem caches, and the GPU driver stayed warm. [Original fixture and procedure](retrieval-verification.md), [prior same-host samples](retrieval-baseline/citation-prior-latency.jsonl), [highlighted samples](retrieval-baseline/citation-highlighted-latency.jsonl)
 
 The first paragraph timer stopped at the first server-validated NDJSON paragraph. The plain and ranged PNG timers stopped after the response body. Text and ranged PNG requests were started in parallel as in the browser. The combined timer ended when both bodies arrived. The script alternated whether the plain or highlighted source requests went first on warm trials and checked their contents after timing. Browser assertions independently verified the image decoded and the marks appeared in the document.
 

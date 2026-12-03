@@ -105,7 +105,7 @@ The fixture adds one PDF with five answerable questions and one unanswerable que
 
 Final retrieval ranks come from a separate call to the retrieval service that handles Ask requests. A retrieval hit or streamed citation hit requires the original chunk range to contain the expected interval on the expected page. A highlight coverage hit requires the displayed range to contain that interval. An exact highlight hit requires identical bounds. Full-chunk fallbacks count every distinct citation that displays its whole chunk. A highlight on the expected page that misses any of the expected interval counts as a wrong line.
 
-The whole-chunk baseline used `ee38f99` on 2026-11-24 with 53 PDFs and 10,005 revision-1 chunks. All five answerable prompts returned the expected range at rank one and cited it. All five highlights covered it with a full-chunk fallback, with zero exact matches and zero wrong lines. The unanswerable question returned `insufficient_evidence` without a paragraph or citation. The raw baseline includes the pinned model digests, fixture hash, expected intervals, final ranks, and streamed citations. [Whole-chunk baseline samples](retrieval-baseline/citation-whole-chunk.jsonl)
+The whole-chunk baseline used `01e7b31` on 2026-11-24 with 53 PDFs and 10,005 revision-1 chunks. All five answerable prompts returned the expected range at rank one and cited it. All five highlights covered it with a full-chunk fallback, with zero exact matches and zero wrong lines. The unanswerable question returned `insufficient_evidence` without a paragraph or citation. The raw baseline includes the pinned model digests, fixture hash, expected intervals, final ranks, and streamed citations. [Whole-chunk baseline samples](retrieval-baseline/citation-whole-chunk.jsonl)
 
 The 2026-11-25 sentence-selection run used the same fixture, revision-1 chunk count, and model digests. Each answerable prompt still retrieved the expected passage at rank one and cited it. The unanswerable prompt returned `insufficient_evidence` without a paragraph or citation. [Sentence-selection samples](retrieval-baseline/citation-sentence-selection.jsonl)
 
@@ -119,6 +119,8 @@ The 2026-11-25 sentence-selection run used the same fixture, revision-1 chunk co
 The selector requires at least two distinct matching terms and uses shared adjacent terms to break equal word counts. Weak or tied matches and incomplete trailing sentences fall back to the full chunk. Focused Ask tests cover those fallbacks, paragraph and list boundaries, and the exact range of a wrapped sentence.
 
 ## Check the browser workflow
+
+Use the citation verification revision `d774a82` for these browser selectors. The [current workspace check](release-verification.md#browser-checks) covers the later citation controls.
 
 From `frontend/`, install the locked dependencies and start Vite with the dedicated API as its proxy target.
 
@@ -140,7 +142,7 @@ When you finish, stop Vite, the API, the dedicated Ollama server, and the Compos
 
 ## Recorded source checks
 
-The five functional prompts passed on 2026-11-22 at `dad579c`. Each cited chunk ID resolved to a stored row with matching coordinates. The expected sources' Unicode code-point offsets decoded to the stored chunk text in the persisted extraction. The four cited nonblank previews and the blank page matched the original pixels. Chrome `157.0.8103.80` passed the live browser check. [Recorded fixture IDs and hashes](retrieval-baseline/manifest.json)
+The five functional prompts passed on 2026-11-22 at `a69c273`. Each cited chunk ID resolved to a stored row with matching coordinates. The expected sources' Unicode code-point offsets decoded to the stored chunk text in the persisted extraction. The four cited nonblank previews and the blank page matched the original pixels. Chrome `157.0.8103.80` passed the live browser check. [Recorded fixture IDs and hashes](retrieval-baseline/manifest.json)
 
 | Question | Expected source | Expected answer |
 | --- | --- | --- |

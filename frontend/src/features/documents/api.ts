@@ -105,6 +105,25 @@ export function getExtractionUrl(id: string): string {
   return `${documentsPath}/${encodeURIComponent(id)}/extraction`;
 }
 
+export async function getDocumentExtraction(id: string, signal: AbortSignal) {
+  const value = await request(getExtractionUrl(id), { cache: 'no-store' }, signal);
+  if (
+    typeof value !== 'object' || value === null ||
+    !('filename' in value) || (value.filename !== null && typeof value.filename !== 'string') ||
+    !('pages' in value) || !Array.isArray(value.pages) || value.pages.length === 0
+  ) throw new Error('The server returned an invalid extraction.');
+
+  const pages = Array.from(value.pages, (page: unknown, index) => {
+    if (
+      typeof page !== 'object' || page === null ||
+      !('page_number' in page) || page.page_number !== index + 1 ||
+      !('text' in page) || typeof page.text !== 'string'
+    ) throw new Error('The server returned invalid page text.');
+    return { pageNumber: page.page_number, text: page.text };
+  });
+  return { filename: value.filename, pages };
+}
+
 function getPagePreviewUrl(page: DocumentPageReference): string {
   return `${documentsPath}/${encodeURIComponent(page.documentId)}/pages/${page.pageNumber}/preview`;
 }

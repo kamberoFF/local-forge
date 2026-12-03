@@ -1,0 +1,2 @@
+export const dangerActionClass = 'inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-danger px-3.5 py-2 text-sm font-semibold text-danger hover:bg-danger-soft disabled:opacity-50 pointer-coarse:min-h-11';
+export const confirmDangerClass = 'inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-danger px-3.5 py-2 text-sm font-semibold text-on-danger hover:bg-danger-hover disabled:opacity-50 pointer-coarse:min-h-11';

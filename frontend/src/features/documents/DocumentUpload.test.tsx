@@ -338,6 +338,21 @@ test('finds the accepted document after the upload response is lost and the page
   expect(sessionStorage.length).toBe(0);
 });
 
+test('describes the loaded page when Activity has older documents to check', async () => {
+  const ready = { ...document, status: 'completed', page_count: 1, index: { status: 'ready', attempts: 1 } };
+  const older = { ...failedDocument, document_id: '13d45ca0-3608-4e8d-a481-e03cd2c60e91', filename: 'Older PDF.pdf' };
+  stubDocuments((path) => Response.json(path.includes('cursor=older')
+    ? { items: [older], next_cursor: null }
+    : { items: [ready], next_cursor: 'older' }));
+  const view = renderDocuments();
+  fireEvent.click(await view.findByRole('button', { name: 'Activity' }));
+  const activity = within(await view.findByRole('dialog', { name: 'Activity' }));
+  expect(await activity.findByText('No activity in the documents loaded so far.')).toBeVisible();
+  expect(activity.queryByText('No uploads or documents need attention.')).toBeNull();
+  fireEvent.click(activity.getByRole('button', { name: 'Load more documents' }));
+  expect(await activity.findByRole('button', { name: /Older PDF\.pdf/ })).toBeVisible();
+});
+
 test('checks and retries a failed index from Activity without claiming readiness early', async () => {
   window.history.replaceState(null, '', '/ask');
   const failedIndex = {
@@ -632,7 +647,7 @@ test('uploads a PDF, follows its persisted status, and preserves the link', asyn
       await waitFor(() => expect(ask).toBeEnabled());
       fireEvent.click(ask);
       expect(await view.findByRole('heading', { name: 'Ask PDFs' })).toBeVisible();
-      expect(window.location.search).toBe('?mode=pdfs');
+      expect(window.location.pathname).toBe('/ask');
       expect(JSON.parse(view.getByRole('status', { name: 'PDF scope' }).textContent ?? '')).toEqual({
         kind: 'selected', documents: [{ document_id: id, filename: 'sample.pdf' }],
       });
@@ -731,7 +746,7 @@ test('distinguishes a failed index, a textless PDF, and an unavailable index', a
   expect(await view.findByText('Upload a PDF with extractable text to ask questions about it.')).toBeInTheDocument();
   expect(within(library).getByText('No searchable text')).toBeInTheDocument();
   expect(view.getByRole('link', { name: 'Open extraction JSON' })).toBeInTheDocument();
-  expect(view.getByRole('link', { name: 'Open PDF preview' })).toHaveAttribute('href', `/documents/${id}/pages/1`);
+  expect(view.getByRole('link', { name: 'Open PDF preview' })).toHaveAttribute('href', `/documents/${id}`);
   expect(fetchDocument).toHaveBeenCalledWith(`${statusPath}/retry-index`, expect.objectContaining({
     method: 'POST',
     body: JSON.stringify({ failure_token: failureToken }),

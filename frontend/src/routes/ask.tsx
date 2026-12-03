@@ -7,10 +7,11 @@ import { useChat } from '../features/chat/chat-context';
 import { generationMessages, outcomeMessages } from '../features/chat/chat-feedback';
 import { useCopyFeedback } from '../features/chat/copy-feedback';
 import { turnScope } from '../features/chat/history';
-import type { ChatTurn, Conversation } from '../features/chat/history';
+import type { ChatTurn } from '../features/chat/history';
 import { buttonClass } from '../features/chat/WorkspaceShell';
 import DocumentScopePicker from '../features/documents/DocumentScopePicker';
 import SourcePreview from '../features/documents/SourcePreview';
+import { useDocumentWorkspace } from '../features/documents/document-workspace';
 import { scopeFilenames, scopeLabel } from '../features/documents/document-scope';
 import type { DocumentScope } from '../features/documents/document-scope';
 import { getLibraryReadiness, parseDocumentPage, parsePageRange } from '../features/documents/api';
@@ -19,8 +20,8 @@ import { paths } from '../router';
 
 const dialogueClass = 'mx-auto w-full max-w-[44rem]';
 const linkClass = 'font-medium text-accent underline underline-offset-2 hover:text-accent-hover';
-const primaryButtonClass = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-accent px-3.5 py-2 text-sm font-semibold text-on-accent hover:bg-accent-hover disabled:bg-subtle disabled:text-soft';
-const dialogClass = 'm-auto max-h-[85dvh] w-[min(25rem,calc(100%-1.5rem))] overflow-y-auto rounded-xl border border-line bg-panel p-5 text-ink shadow-xl backdrop:bg-scrim';
+const composerControlClass = 'min-h-9 rounded-lg border border-line bg-canvas px-2.5 text-sm font-medium text-ink hover:bg-subtle disabled:opacity-50 pointer-coarse:min-h-11';
+const sendButtonClass = 'inline-flex min-h-11 min-w-11 items-center justify-center gap-2 rounded-xl bg-accent px-3 text-sm font-semibold text-on-accent hover:bg-accent-hover disabled:bg-subtle disabled:text-muted';
 const sourceRegionId = 'citation-preview';
 
 const readinessMessages = {
@@ -81,6 +82,7 @@ function useReadiness() {
 }
 
 function Readiness(props: { status: ReturnType<typeof useReadiness> }) {
+  const workspace = useDocumentWorkspace();
   return (
     <div id="library-readiness" class="flex flex-wrap gap-x-2 text-xs text-muted" aria-live="polite">
       <Switch>
@@ -90,9 +92,11 @@ function Readiness(props: { status: ReturnType<typeof useReadiness> }) {
         <Match when={props.status.current()}>
           {(status) => (
             <>
-              <p>{readinessMessages[status()]}</p>
+              <p class={status() === 'ready' ? 'sr-only' : undefined}>{readinessMessages[status()]}</p>
               <Show when={status() === 'empty'}>
-                <a class={linkClass} href={`${paths()}#upload-heading`}>Upload a PDF</a>
+                <button type="button" class={linkClass} aria-haspopup="dialog" onClick={() => workspace.openUpload()}>
+                  Upload a PDF
+                </button>
               </Show>
               <Show when={status() === 'preparing' || status() === 'needs_attention'}>
                 <a class={linkClass} href={paths()}>Open Documents</a>
@@ -245,16 +249,23 @@ function Turn(props: {
           <div class="flex flex-wrap items-center gap-x-2">
             <button
               type="button"
-              class="min-h-9 rounded-md px-2 text-xs font-semibold text-accent hover:bg-selected pointer-coarse:min-h-11"
+              class="inline-flex min-h-9 items-center gap-1.5 rounded-md px-2 text-xs font-semibold text-muted hover:bg-subtle hover:text-ink pointer-coarse:min-h-11"
+              aria-label="Copy answer Markdown"
               onClick={() => void clipboard.copy(props.turn.paragraphs.map(({ text }) => text).join('\n\n'))}
             >
-              Copy answer Markdown
+              <svg aria-hidden="true" class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="8" y="8" width="12" height="12" rx="2" />
+                <path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" />
+              </svg>
+              Copy
             </button>
             <span role="status" class="text-xs text-muted empty:sr-only">{clipboard.feedback()}</span>
           </div>
         </section>
       </Show>
-      <div role="status" class="flex items-center gap-2 text-sm text-muted empty:sr-only">
+      <div role="status" class={['flex items-center gap-2 text-sm text-muted empty:sr-only', {
+        'sr-only': outcome() === 'answered' && props.turn.paragraphs.length > 0,
+      }]}>
         <Switch>
           <Match when={outcome() === 'pending'}>
             <progress aria-label={generationMessages[chat.stage()]} class="inline-block w-12 shrink-0 accent-accent" />
@@ -295,64 +306,46 @@ function Turn(props: {
   );
 }
 
-function ChatActions(props: { conversation: Conversation; onDelete: () => void }) {
-  const chat = useChat();
-  const [error, setError] = createSignal('');
-  const [saving, setSaving] = createSignal(false);
-  let renameDialog: HTMLDialogElement | undefined;
-  let deleteDialog: HTMLDialogElement | undefined;
-  let nameField: HTMLInputElement | undefined;
+const welcomeContent = {
+  pdfs: {
+    title: 'What’s in your PDFs?',
+    description: 'Ask about the PDFs in your scope and follow citations back to the source.',
+    prompts: ['Summarize the main points', 'Find key dates and deadlines', 'List the open questions'],
+  },
+  general: {
+    title: 'What can I help with?',
+    description: 'Use General chat to write, brainstorm, and work through ideas.',
+    prompts: ['Help me draft an email', 'Explain a topic step by step', 'Brainstorm ideas for a project'],
+  },
+};
+
+function ChatWelcome(props: { mode: keyof typeof welcomeContent; usePrompt: (prompt: string) => void }) {
+  const content = () => welcomeContent[props.mode];
   return (
-    <div class="flex shrink-0 gap-2">
-      <button type="button" class={buttonClass} onClick={() => {
-        setError('');
-        if (nameField) nameField.value = props.conversation.title;
-        renameDialog?.showModal();
-        nameField?.select();
-      }}>Rename</button>
-      <button type="button" class={buttonClass} onClick={() => {
-        setError('');
-        deleteDialog?.showModal();
-      }}>Delete</button>
-      <dialog ref={renameDialog} aria-labelledby="rename-chat-heading" class={dialogClass}>
-        <h2 id="rename-chat-heading" class="mb-3 font-bold">Rename chat</h2>
-        <form class="space-y-3" onSubmit={async (event) => {
-          event.preventDefault();
-          const title = nameField?.value.trim();
-          if (!title || saving()) return;
-          setSaving(true);
-          const renamed = await chat.rename(props.conversation.id, title);
-          setSaving(false);
-          if (renamed) renameDialog?.close();
-          else setError('Could not rename this chat. Try again.');
-        }}>
-          <label for="chat-title" class="block text-sm font-medium">Chat title</label>
-          <input ref={nameField} id="chat-title" required maxlength={120} autofocus class="w-full rounded-lg border border-control bg-canvas p-2" />
-          <Show when={error()}><p role="alert" class="text-sm text-danger">{error()}</p></Show>
-          <div class="flex justify-end gap-2">
-            <button type="button" class={buttonClass} onClick={() => renameDialog?.close()}>Cancel</button>
-            <button type="submit" class={primaryButtonClass} disabled={saving()}>Save title</button>
-          </div>
-        </form>
-      </dialog>
-      <dialog ref={deleteDialog} aria-labelledby="delete-chat-heading" class={dialogClass}>
-        <h2 id="delete-chat-heading" class="font-bold">Delete chat?</h2>
-        <p class="my-3 text-sm">This removes the conversation from this browser profile.</p>
-        <Show when={error()}><p role="alert" class="mb-3 text-sm text-danger">{error()}</p></Show>
-        <div class="flex justify-end gap-2">
-          <button type="button" autofocus class={buttonClass} onClick={() => deleteDialog?.close()}>Cancel</button>
-          <button type="button" class={buttonClass} disabled={saving()} onClick={async () => {
-            const id = props.conversation.id;
-            setSaving(true);
-            const deleted = await chat.remove(id);
-            setSaving(false);
-            if (deleted) {
-              if (deleteDialog?.open) deleteDialog.close();
-              props.onDelete();
-            } else setError('Could not delete this chat. Try again.');
-          }}>Delete chat</button>
-        </div>
-      </dialog>
+    <div class={`${dialogueClass} my-auto py-6 sm:py-9`}>
+      <div class="mx-auto max-w-[34rem] space-y-3">
+        <span class="grid size-11 place-items-center rounded-xl bg-selected text-accent" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <Show when={props.mode === 'pdfs'} fallback={<path d="M5 18l-2 2V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5Zm3-7h8m-8 3h5" />}>
+              <path d="M8 3h7l4 4v14H5V3h3Zm6 0v5h5M8 12h8m-8 4h6" />
+            </Show>
+          </svg>
+        </span>
+        <h1 class="text-3xl font-semibold tracking-tight sm:text-4xl">{content().title}</h1>
+        <p class="max-w-[30rem] text-sm leading-relaxed text-muted sm:text-base">{content().description}</p>
+        <ul class="flex flex-wrap gap-2 pt-2">
+          <For each={content().prompts}>{(prompt) => (
+            <li>
+              <button type="button" class={`${buttonClass} inline-flex items-center gap-2 text-left`} onClick={() => props.usePrompt(prompt)}>
+                {prompt}
+                <svg aria-hidden="true" class="size-3.5 shrink-0 text-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M7 17 17 7M7 7h10v10" />
+                </svg>
+              </button>
+            </li>
+          )}</For>
+        </ul>
+      </div>
     </div>
   );
 }
@@ -386,6 +379,7 @@ export default function Ask() {
   const canAsk = (scope: DocumentScope) => !chat.loading() && !chat.active() &&
     (chat.mode() === 'general' || scope.kind === 'selected' || readiness.current() === 'ready');
   const canSend = () => canAsk(chat.composerScope()) && !composing() && !!chat.draftText().trim();
+  const welcome = () => !chat.loading() && !chat.selected();
   const selectedAttempt = () => chat.active()?.chatId === chat.selectedId() && !!chat.active();
   let questionField: HTMLTextAreaElement | undefined;
   let transcript: HTMLDivElement | undefined;
@@ -492,19 +486,13 @@ export default function Ask() {
     <main class="flex h-full min-h-0 bg-canvas text-ink">
       <Title>{chat.mode() === 'pdfs' ? 'Ask PDFs' : 'General chat'} | Local Forge</Title>
       <div class={{ 'min-h-0 min-w-0 flex-1 flex-col': true, 'hidden lg:flex': !!activeCitation(), flex: !activeCitation() }}>
-        <header class="shrink-0 border-b border-line bg-panel px-3 sm:px-6">
-          <div class={`${dialogueClass} flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2 sm:py-3`}>
-            <div class="min-w-0">
-              <Show when={chat.selected()}>
-                {(selected) => <p class="text-xs font-medium text-muted">{selected().mode === 'pdfs' ? 'Ask PDFs' : 'General chat'}</p>}
-              </Show>
-              <h1 class="text-lg font-semibold wrap-anywhere sm:text-2xl">{chat.selected()?.title ?? (chat.mode() === 'pdfs' ? 'Ask PDFs' : 'General chat')}</h1>
-            </div>
-            <Show when={chat.selected()}>
-              {(selected) => <ChatActions conversation={selected()} onDelete={() => questionField?.focus()} />}
-            </Show>
-          </div>
-        </header>
+        <Show when={chat.selected()?.title}>
+          {(title) => (
+            <header class="shrink-0 px-3 pt-3 sm:px-6 md:sr-only">
+              <h1 class={`${dialogueClass} truncate text-base font-semibold leading-7 text-muted`} title={title()}>{title()}</h1>
+            </header>
+          )}
+        </Show>
         <div class="relative flex min-h-0 flex-1 flex-col">
           <div
             ref={transcript}
@@ -512,10 +500,20 @@ export default function Ask() {
             role="region"
             aria-label="Conversation transcript"
             tabindex="0"
-            class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent sm:px-6"
+            class={['min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent sm:px-6', {
+              'flex flex-col': welcome(),
+            }]}
             onScroll={(event) => updateTranscriptFollow(event.currentTarget)}
           >
-            <div class={`${dialogueClass} space-y-5 py-4 sm:py-6`}>
+            <Show when={welcome()}>
+              <ChatWelcome mode={chat.mode()} usePrompt={(prompt) => {
+                if (questionField) questionField.value = prompt;
+                chat.saveDraft(prompt);
+                setQuestionError('');
+                questionField?.focus();
+              }} />
+            </Show>
+            <div class={`${dialogueClass} space-y-5 py-4 empty:hidden sm:py-6`}>
               <For each={chat.selected()?.turns} keyed={(turn) => turn.id}>
                 {(turn) => (
                   <Turn
@@ -543,101 +541,107 @@ export default function Ask() {
           </Show>
         </div>
         <div class="shrink-0 px-3 pb-3 sm:px-6 sm:pb-5">
-          <form class={`${dialogueClass} space-y-2 rounded-xl border border-control bg-panel p-2.5 sm:p-3`} onSubmit={(event) => {
-            event.preventDefault();
-            sendQuestion();
-          }}>
-            <label for="question" class="sr-only">Question</label>
-            <textarea
-              ref={questionField}
-              id="question"
-              name="question"
-              rows={2}
-              placeholder={chat.mode() === 'general' ? 'Message General chat' : chat.selected() ? 'Ask a follow-up' : 'Ask about your PDFs'}
-              aria-describedby={chat.mode() === 'pdfs' ? 'send-hint library-readiness' : 'send-hint'}
-              aria-invalid={questionError() ? 'true' : undefined}
-              class="block min-h-14 w-full max-h-32 resize-none rounded-md p-1.5 text-base placeholder:text-muted field-sizing-content"
-              onInput={(event) => {
-                chat.saveDraft(event.currentTarget.value, compositionEditor);
-                setQuestionError('');
-              }}
-              onCompositionStart={() => {
-                compositionEditor = chat.editorId();
-                setComposing(true);
-              }}
-              onCompositionEnd={(event) => {
-                if (compositionEditor !== undefined) chat.saveDraft(event.currentTarget.value, compositionEditor);
-                compositionEditor = undefined;
-                setComposing(false);
-              }}
-              onKeyDown={(event) => {
-                if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey ||
-                  event.isComposing || event.keyCode === 229 || compositionEditor !== undefined) return;
-                event.preventDefault();
-                sendQuestion();
-              }}
-            />
-            <Show when={questionError()}><p role="alert" class="text-sm text-danger">{questionError()}</p></Show>
-            <div class="flex flex-wrap items-end justify-between gap-x-3 gap-y-2">
-              <div class="min-w-0 flex-1 basis-52 space-y-1">
-                <div class="flex min-w-0 flex-wrap items-center gap-2">
-                  <Show when={chat.mode() === 'pdfs'}>
-                    <button
-                      type="button"
-                      class={`${buttonClass} inline-flex max-w-full items-center gap-2 text-left`}
-                      aria-haspopup="dialog"
-                      aria-label={`PDF scope, ${scopeLabel(chat.composerScope())}`}
-                      disabled={chat.loading()}
-                      onClick={(event) => openScopePicker(event.currentTarget)}
-                    >
-                      <svg aria-hidden="true" class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-                        <rect x="8" y="3" width="12" height="15" rx="2" />
-                        <path d="M16 21H6a2 2 0 0 1-2-2V8" />
+          <div class={dialogueClass}>
+            <form class="space-y-2 rounded-2xl border border-control bg-panel p-2.5 shadow-sm focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20 sm:p-3" onSubmit={(event) => {
+              event.preventDefault();
+              sendQuestion();
+            }}>
+              <label for="question" class="sr-only">Question</label>
+              <textarea
+                ref={questionField}
+                id="question"
+                name="question"
+                rows={2}
+                placeholder={chat.mode() === 'general' ? 'Message General chat' : chat.selected() ? 'Ask a follow-up' : 'Ask about your PDFs'}
+                aria-describedby={['send-hint', chat.mode() === 'pdfs' && 'library-readiness', questionError() && 'question-error'].filter(Boolean).join(' ')}
+                aria-invalid={questionError() ? 'true' : undefined}
+                class="block min-h-12 w-full max-h-32 resize-none rounded-md px-2 py-2 text-base leading-relaxed placeholder:text-muted focus-visible:outline-none field-sizing-content sm:min-h-14"
+                onInput={(event) => {
+                  chat.saveDraft(event.currentTarget.value, compositionEditor);
+                  setQuestionError('');
+                }}
+                onCompositionStart={() => {
+                  compositionEditor = chat.editorId();
+                  setComposing(true);
+                }}
+                onCompositionEnd={(event) => {
+                  if (compositionEditor !== undefined) chat.saveDraft(event.currentTarget.value, compositionEditor);
+                  compositionEditor = undefined;
+                  setComposing(false);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey ||
+                    event.isComposing || event.keyCode === 229 || compositionEditor !== undefined) return;
+                  event.preventDefault();
+                  sendQuestion();
+                }}
+              />
+              <Show when={questionError()}><p id="question-error" role="alert" class="px-2 text-sm text-danger">{questionError()}</p></Show>
+              <div class="flex items-end justify-between gap-x-2 gap-y-2">
+                <div class="min-w-0 flex-1">
+                  <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <Show when={chat.mode() === 'pdfs'}>
+                      <button
+                        type="button"
+                        class={`${composerControlClass} inline-flex max-w-full items-center gap-1.5 text-left`}
+                        aria-haspopup="dialog"
+                        aria-label={`PDF scope, ${scopeLabel(chat.composerScope())}`}
+                        disabled={chat.loading()}
+                        onClick={(event) => openScopePicker(event.currentTarget)}
+                      >
+                        <svg aria-hidden="true" class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                          <rect x="8" y="3" width="12" height="15" rx="2" />
+                          <path d="M16 21H6a2 2 0 0 1-2-2V8" />
+                        </svg>
+                        <span class="truncate">{scopeLabel(chat.composerScope())}</span>
+                      </button>
+                    </Show>
+                    <Show when={!chat.selected()}>
+                      <label class="inline-flex items-center gap-1.5 text-xs font-medium text-muted">
+                        <span class="sr-only">Chat mode</span>
+                        <select class={composerControlClass} value={chat.mode()} onChange={(event) => {
+                          chat.setDraftMode(event.currentTarget.value === 'general' ? 'general' : 'pdfs');
+                        }}>
+                          <option value="pdfs">Ask PDFs</option>
+                          <option value="general">General chat</option>
+                        </select>
+                      </label>
+                    </Show>
+                  </div>
+                </div>
+                <div class="ml-auto flex shrink-0 items-center gap-2">
+                  <Show when={selectedAttempt()} fallback={
+                    <button type="submit" disabled={!canSend()} class={sendButtonClass}>
+                      <span class="sr-only sm:not-sr-only">Send</span>
+                      <svg aria-hidden="true" class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 19V5m-6 6 6-6 6 6" />
                       </svg>
-                      <span>PDF scope · {scopeLabel(chat.composerScope())}</span>
+                    </button>
+                  }>
+                    <button type="button" class="inline-flex min-h-11 items-center gap-2 rounded-xl bg-selected px-3 text-sm font-semibold text-accent hover:bg-subtle" onClick={() => {
+                      chat.stop();
+                      questionField?.focus();
+                    }}>
+                      <svg aria-hidden="true" class="size-3" viewBox="0 0 16 16" fill="currentColor"><rect x="2" y="2" width="12" height="12" rx="2" /></svg>
+                      Stop
                     </button>
                   </Show>
-                  <Show when={!chat.selected()}>
-                    <label class="inline-flex items-center gap-1.5 text-xs font-medium text-muted">
-                      <span class="sr-only">Chat mode</span>
-                      <select class={`${buttonClass} px-2`} value={chat.mode()} onChange={(event) => {
-                        chat.setDraftMode(event.currentTarget.value === 'general' ? 'general' : 'pdfs');
-                      }}>
-                        <option value="pdfs">Ask PDFs</option>
-                        <option value="general">General chat</option>
-                      </select>
-                    </label>
-                  </Show>
                 </div>
-                <Show when={chat.mode() === 'pdfs' && scopeFilenames(chat.composerScope())}>
-                  {(filenames) => <p class="line-clamp-2 text-xs text-muted wrap-anywhere" title={filenames()}>{filenames()}</p>}
-                </Show>
-                <p id="send-hint" class="text-xs text-muted max-sm:sr-only">Enter to send · Shift + Enter for a new line</p>
               </div>
-              <div class="ml-auto flex shrink-0 items-center gap-2">
-                <Show when={selectedAttempt()} fallback={
-                  <button type="submit" disabled={!canSend()} class={primaryButtonClass}>
-                    Send
-                    <svg aria-hidden="true" class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                      <path d="M12 19V5m-6 6 6-6 6 6" />
-                    </svg>
-                  </button>
-                }>
-                  <button type="button" class={`${buttonClass} inline-flex min-h-11 items-center gap-2 bg-selected text-accent`} onClick={() => {
-                    chat.stop();
-                    questionField?.focus();
-                  }}>
-                    <svg aria-hidden="true" class="size-3" viewBox="0 0 16 16" fill="currentColor"><rect x="2" y="2" width="12" height="12" rx="2" /></svg>
-                    Stop
-                  </button>
-                </Show>
+            </form>
+            <div class="mt-1.5 space-y-1 px-2">
+              <Show when={chat.mode() === 'pdfs' && scopeFilenames(chat.composerScope())}>
+                {(filenames) => <p class="line-clamp-2 text-xs text-muted wrap-anywhere" title={filenames()}>{filenames()}</p>}
+              </Show>
+              <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                <Show when={chat.mode() === 'pdfs'}><Readiness status={readiness} /></Show>
+                <p id="send-hint" class="ml-auto text-xs text-muted max-sm:sr-only">Enter to send · Shift + Enter for a new line</p>
               </div>
+              <Show when={chat.active() && !selectedAttempt()}>
+                <button type="button" class={`${linkClass} text-sm`} onClick={() => chat.select(chat.active()?.chatId)}>Return to answering chat</button>
+              </Show>
             </div>
-            <Show when={chat.active() && !selectedAttempt()}>
-              <button type="button" class={`${linkClass} text-sm`} onClick={() => chat.select(chat.active()?.chatId)}>Return to answering chat</button>
-            </Show>
-            <Show when={chat.mode() === 'pdfs'}><Readiness status={readiness} /></Show>
-          </form>
+          </div>
         </div>
       </div>
       <Show when={activeScopePicker()} keyed>
