@@ -16,7 +16,7 @@ bash scripts/local-forge.sh start
 
 Open `http://127.0.0.1:3000` after the launcher reports that Local Forge is ready. Upload a PDF with selectable text and choose **Ask about this PDF** when it reaches **Ready to ask**. Ask about a specific fact in that document and open its citation.
 
-On the first run, the launcher creates `.env` with random local passwords, installs dependencies from the lockfiles, starts Compose, downloads missing Ollama models, and applies the database migrations. It checks both worker subscriptions and confirms that the frontend can reach the document API. The Compose Ollama service uses the CPU. If cold answers time out, increase `OLLAMA_READ_TIMEOUT` and `OLLAMA_GENERATION_TIMEOUT` in `.env` or use a local Ollama server with GPU support.
+On the first run, the launcher creates `.env` with random local passwords, installs dependencies from the lockfiles, starts Compose, downloads missing Ollama models, and applies the database migrations. It checks both worker subscriptions and confirms that the frontend can reach the document API. The Compose Ollama service uses the CPU. The sample `.env` gives cold replies up to four minutes. Adjust `OLLAMA_READ_TIMEOUT` and `OLLAMA_GENERATION_TIMEOUT` in your `.env` if needed, or use a local Ollama server with GPU support.
 
 - Run `status` in a second terminal to see the startup stage and log directory. Each attempt writes separate logs under `.local-forge/logs/`.
 - Run `setup` to generate the local environment and install dependencies before starting the services.

@@ -139,9 +139,10 @@ def workspace(browser: Browser, origin: str, records: list[str], *, live: bool) 
             turn = ask(page, question)
         assert first_id in sent.value.post_data and second_id in sent.value.post_data
         answer = turn.get_by_role("region", name="Answer")
-        expect(answer).to_contain_text(re.compile("cobalt blue", re.I), timeout=145_000)
+        timeout = 270_000 if live else 15_000
+        expect(answer).to_contain_text(re.compile("cobalt blue", re.I), timeout=timeout)
         source = answer.get_by_role("link", name=re.compile(re.escape(filename)))
-        expect(source).to_be_visible(timeout=145_000)
+        expect(source).to_be_visible(timeout=timeout)
         path = source.get_attribute("href")
         assert path and path.startswith(f"/documents/{first_id}/pages/1?")
         source.press("Enter")
