@@ -479,6 +479,38 @@ def verify_models(run: Run) -> None:
         print(f"Found {name} at {base_url}.")
 
 
+def start_infrastructure(run: Run) -> None:
+    stack = run.stack
+    services = INFRASTRUCTURE[:-1] if stack.native_ollama else INFRASTRUCTURE
+    try:
+        run.command(
+            "compose-up",
+            [
+                *stack.compose,
+                "up",
+                "-d",
+                "--no-recreate",
+                "--wait",
+                "--wait-timeout",
+                "90",
+                *services,
+            ],
+            timeout=1200,
+        )
+    except LaunchError as error:
+        try:
+            logs = run.command(
+                "container-logs",
+                [*stack.compose, "logs", "--no-color", "--tail", "30", *services],
+                timeout=20,
+            )
+        except LaunchError as log_error:
+            raise LaunchError(
+                f"{error}\nCould not collect container logs: {log_error}"
+            ) from error
+        raise LaunchError(f"{error}\nRecent container logs: {logs}") from error
+
+
 def start(run: Run) -> None:
     stack = run.stack
     check_ports(stack)
@@ -487,21 +519,7 @@ def start(run: Run) -> None:
         "infrastructure",
         "Starting Compose services and waiting for their health checks…",
     )
-    services = INFRASTRUCTURE[:-1] if stack.native_ollama else INFRASTRUCTURE
-    run.command(
-        "compose-up",
-        [
-            *stack.compose,
-            "up",
-            "-d",
-            "--no-recreate",
-            "--wait",
-            "--wait-timeout",
-            "90",
-            *services,
-        ],
-        timeout=1200,
-    )
+    start_infrastructure(run)
     run.publish("models", "Checking the local models…")
     verify_models(run)
     run.publish("migration", "Applying database migrations…")
