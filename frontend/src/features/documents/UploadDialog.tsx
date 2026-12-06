@@ -1,6 +1,7 @@
 import { createEffect, Show } from 'solid-js';
 
-import { actionClass, dialogClass, fileInputClass, primaryActionClass, quietActionClass } from './DocumentControls';
+import DialogCloseButton from '../../DialogCloseButton';
+import { actionClass, dialogClass, fileInputClass, primaryActionClass } from './DocumentControls';
 import { useDocumentWorkspace } from './document-workspace';
 import { formatUploadSize, useUploads } from './upload-context';
 
@@ -52,7 +53,7 @@ export default function UploadDialog() {
           {replacement() === 'unlocked' ? 'Upload unlocked PDF'
             : replacement() === 'replacement' ? 'Upload replacement PDF' : 'Upload a PDF'}
         </h2>
-        <button ref={closeButton} type="button" class={quietActionClass} onClick={close}>Close</button>
+        <DialogCloseButton ref={closeButton} onClick={close} />
       </div>
       <Show when={replacement() === 'unlocked'}>
         <p class="mt-2 text-sm text-muted">Choose a saved copy that opens without a password.</p>

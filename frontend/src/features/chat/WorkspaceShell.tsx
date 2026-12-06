@@ -2,9 +2,10 @@ import { useLocation, useNavigate } from '@solidjs/router';
 import { createEffect, createMemo, createSignal, createUniqueId, For, Loading, onSettled, Show } from 'solid-js';
 import type { ParentProps } from 'solid-js';
 
+import DialogCloseButton from '../../DialogCloseButton';
 import { paths } from '../../router';
 import { confirmDangerClass } from '../../ui-actions';
-import { parseTheme, readTheme, saveTheme } from '../../theme';
+import { applyTheme, parseTheme, readTheme, saveTheme } from '../../theme';
 import Activity from '../documents/Activity';
 import UploadDialog from '../documents/UploadDialog';
 import { useChat } from './chat-context';
@@ -16,16 +17,23 @@ export const buttonClass = 'min-h-9 rounded-lg border border-control bg-panel px
 
 const navLinkClass = 'flex min-h-10 items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm font-medium text-ink hover:bg-subtle aria-[current=page]:bg-selected aria-[current=page]:text-accent pointer-coarse:min-h-11';
 
+const themeIconPaths = {
+  system: 'M6 4h12a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm6 13v3m-4 0h8',
+  light: 'M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0-13v2m0 14v2M3 12h2m14 0h2M5.6 5.6 7 7m10 10 1.4 1.4m0-12.8L17 7M7 17l-1.4 1.4',
+  dark: 'M20.5 14.4A8.8 8.8 0 0 1 9.6 3.5 8.8 8.8 0 1 0 20.5 14.4Z',
+};
+
 function ThemeSelector() {
   const [theme, setTheme] = createSignal(readTheme());
-  createEffect(theme, (next) => {
-    document.documentElement.dataset.theme = next;
-  });
+  createEffect(theme, applyTheme);
 
   return (
-    <label class="flex items-center gap-2 text-xs font-medium text-muted">
-      <span class="sr-only sm:not-sr-only">Theme</span>
-      <select class={buttonClass} value={theme()} onChange={(event) => {
+    <label class="relative inline-flex items-center">
+      <span class="sr-only">Theme</span>
+      <svg aria-hidden="true" class="pointer-events-none absolute left-2.5 size-4 text-accent forced-colors:text-[CanvasText]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <path d={themeIconPaths[theme()]} />
+      </svg>
+      <select class="min-h-10 w-28 appearance-none rounded-full border border-line bg-subtle pr-7 pl-8 text-sm font-medium text-ink hover:border-control focus-visible:outline-offset-2 motion-safe:transition-colors pointer-coarse:min-h-11 forced-colors:border-[ButtonText]" value={theme()} onChange={(event) => {
         const next = parseTheme(event.currentTarget.value);
         setTheme(next);
         saveTheme(next);
@@ -34,6 +42,9 @@ function ThemeSelector() {
         <option value="light">Light</option>
         <option value="dark">Dark</option>
       </select>
+      <svg aria-hidden="true" class="pointer-events-none absolute right-2.5 size-3.5 text-muted forced-colors:text-[CanvasText]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="m6 9 6 6 6-6" />
+      </svg>
     </label>
   );
 }
@@ -412,13 +423,7 @@ export default function WorkspaceShell(props: ParentProps) {
       >
         <div class="flex shrink-0 items-center justify-between gap-3">
           <h2 id={drawerTitleId} class="text-lg font-semibold">Workspace</h2>
-          <button type="button" autofocus aria-label="Close sidebar"
-            class="grid size-11 place-items-center rounded-lg text-muted hover:bg-subtle hover:text-ink"
-            onClick={() => drawer?.close()}>
-            <svg aria-hidden="true" class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
-              <path d="m6 6 12 12M18 6 6 18" />
-            </svg>
-          </button>
+          <DialogCloseButton autofocus label="Close sidebar" onClick={() => drawer?.close()} />
         </div>
         <WorkspaceNavigation documents={location.pathname === paths()} mode={inChat() ? currentMode() : undefined}
           chooseMode={chooseMode} leave={closeOnNavigation} />
