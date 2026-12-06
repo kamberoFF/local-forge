@@ -1,28 +1,15 @@
 ## Document Intelligence
 
-This backend is responsible for the document intelligence platform.
-
-Planned capabilities include:
-
-- Document ingestion and metadata management
-- PDF text extraction
-- Document chunking
-- Embedding generation
-- Vector and full-text retrieval
-- RAG orchestration
-- LLM response streaming
-- Background job coordination
+The backend runs the document API, background workers, and local model integrations. Read the [backend README](README.md) when working on an API contract, worker, migration, or recovery command.
 
 Keep API endpoints thin and document-processing logic separate from HTTP handlers.
 
-Document ingestion and embedding generation will eventually be processed asynchronously by background workers.
-
-Use RabbitMQ for planned message-driven workflows, but do not introduce it until explicitly requested.
+Keep PDF extraction and indexing asynchronous. PostgreSQL owns job state and RabbitMQ delivers jobs to both workers. Preserve retry, duplicate delivery, and interruption recovery when changing those workflows.
 
 Keep Ollama integration isolated behind a dedicated service.
 
-Preserve source document identifiers, page references, and extraction metadata for future citation support.
+Preserve source document identifiers, page references, extraction metadata, and text offsets through retrieval and citations.
 
 Treat uploaded files and extracted content as untrusted input.
 
-Do not implement future capabilities until requested.
+Keep changes within the requested milestone. See the [roadmap](../docs/ROADMAP.md) for completed and planned work.

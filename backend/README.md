@@ -1,10 +1,33 @@
 # Local Forge backend
 
-See the [local development guide](../README.md) for installation, service startup, and verification commands.
+FastAPI handles requests and streams replies. Separate workers extract PDF text and publish searchable chunks. PostgreSQL owns job state, MinIO holds the originals, RabbitMQ delivers jobs, and Ollama runs chat and embeddings locally.
+
+## Run and inspect the backend
+
+Start the full app with the [repository launcher](../README.md#run-a-demo). For manual startup, use the [local development guide](../docs/local-development.md#start-the-app) to bring up the services and run the API and workers in separate terminals. The commands below run from `backend/`.
+
+```bash
+uv sync --locked
+uv run --locked --env-file ../.env alembic upgrade head
+uv run --locked --env-file ../.env fastapi run --host 127.0.0.1 --port 8000
+```
+
+With the API running, use [OpenAPI documentation](http://127.0.0.1:8000/docs) to inspect request and response schemas. A `200` from `/health` confirms the HTTP process is serving. A `200` from `/api/documents` also checks the document database path.
+
+| Area | Start here |
+| --- | --- |
+| Application and HTTP handlers | [FastAPI entry point](main.py), [document requests](ingestion.py), and [chat](chat.py) |
+| Upload, state, and delivery | [Document store](document_store.py), [MinIO adapter](document_storage.py), and [RabbitMQ adapter](document_broker.py) |
+| Extraction and page preview | [Extraction worker](document_worker.py), [PDF subprocess](pdf_runner.py), and [document previews](document_preview.py) |
+| Indexing and retrieval | [Indexing worker](document_index_worker.py), [chunking](document_chunking.py), and [hybrid retrieval](document_retrieval.py) |
+| Model requests and cited answers | [Ollama chat](ollama_service.py), [embeddings](ollama_embeddings.py), and [document answers](document_answers.py) |
+| Schema and verification | [Alembic migrations](migrations/versions/), [pytest suites](tests/), and [verification scripts](verification/) |
+
+Run the [code checks](../docs/local-development.md#run-the-code-checks) for routine changes. Use [isolated integration services](../docs/local-development.md#run-integration-tests) for tests that exercise database migrations, object storage, or RabbitMQ.
 
 ## Chat API
 
-Send `POST /api/chat` with a JSON body such as `{"prompt":"Say hello."}`. Each request sends one user prompt to the configured model.
+Send `POST /api/chat` with a JSON body such as `{"prompt":"Say hello."}`. For a follow-up, the client can send conversation history with the current prompt. See the [request schema](conversation.py).
 
 The response uses `application/x-ndjson`. Read complete lines and append the text from each `delta` event in order. A `done` event marks success.
 
@@ -17,6 +40,20 @@ The response uses `application/x-ndjson`. Read complete lines and append the tex
 FastAPI returns HTTP 422 for an invalid prompt and HTTP 502 if Ollama fails before the stream starts. A failure after streaming begins ends the stream with `{"type":"error","message":"..."}`. If the connection closes without a terminal event, treat the reply as incomplete.
 
 `GET /health` checks that FastAPI is serving requests.
+
+## Ask PDFs and open sources
+
+Send `POST /api/documents/ask` with a JSON body such as `{"question":"Which parts are covered by the warranty?"}`. Omit `document_ids` to search all indexed PDFs. To scope an answer, send one to 20 distinct IDs for ready PDFs. A selected PDF can become unavailable if someone deletes it or rebuilds its index. Refresh the selection when the API reports `scope_unavailable`.
+
+The response uses `application/x-ndjson`. A `paragraph` event includes text and validated citations. A `done` event reports `answered` or `insufficient_evidence`. Send `X-Answer-Progress: 1` if you want progress events. A stream that closes without a terminal event is incomplete. [Streaming contract tests](tests/test_document_answers.py)
+
+| Endpoint | What it returns |
+| --- | --- |
+| `GET /api/documents/readiness` | Whether the library is empty, preparing, ready, or needs attention. |
+| `GET /api/documents/{id}/pages/{page}/text` | Saved extracted text for a page. Page numbers start at 1. |
+| `GET /api/documents/{id}/pages/{page}/preview` | Original page rendered as PNG. Optional paired `start` and `end` offsets request a highlight. |
+
+Use the document ID, page number, and offsets supplied by the citation. The preview reports `X-PDF-Highlight: applied` or `unavailable` for a marked request. The text endpoint lets the UI show the saved evidence independently of the raster. [Preview contract tests](tests/test_page_previews.py)
 
 ## Local embeddings
 
@@ -121,6 +158,8 @@ The `200` JSON response contains a document UUID, the original filename, the fil
 The endpoint returns `413` for oversized uploads and `415` for non-PDF content. It returns `422` for unreadable PDFs, PDFs that require a password, or PDFs that exceed the page or extracted text limits. If extraction is busy or times out, the endpoint returns `503`.
 
 ## Environment variables
+
+The [repository template](../.env.example) lists the values needed for a local stack. The table shows application defaults when a setting is absent. New `.env` files from the template set both Ollama timeouts to 240 seconds for CPU inference. [Service connection settings](document_settings.py) · [Ports and Compose project names](../docs/local-development.md#choose-a-local-configuration)
 
 | Variable | Default | Purpose |
 | --- | --- | --- |

@@ -2,19 +2,9 @@
 
 ## Application Context
 
-This frontend belongs to a self-hosted document intelligence platform.
+The frontend provides the document library, upload and processing feedback, chat, and cited source previews. Read the [frontend README](README.md) when changing a route, browser state, the API proxy, or frontend verification.
 
-The application will eventually provide:
-
-- Document uploads and management
-- Document processing status and progress
-- Document previews
-- AI-assisted document question answering
-- Source citations and document references
-- Search across indexed documents
-- Background processing notifications
-
-Do not implement these features until explicitly requested.
+Keep changes within the requested milestone. See the [roadmap](../docs/ROADMAP.md) for completed and planned work.
 
 ## Technology Stack
 
@@ -59,7 +49,7 @@ Follow its instructions rather than using React patterns or outdated SolidJS 1.x
 
 ## Document Processing UI
 
-When document-related features are implemented:
+When changing document workflows:
 
 - Represent upload and processing states explicitly.
 - Handle pending, processing, completed, and failed states.

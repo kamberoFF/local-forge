@@ -1,5 +1,7 @@
 # Local Forge roadmap
 
+Local Forge supports one local operator, with the full PDF upload, search, answer, and citation workflow. Start with the [repository guide](../README.md) to run the app. Use this roadmap to track shipped milestones and the work that follows them.
+
 ## Completed milestones
 
 - Development foundation. SolidJS 2.0 starter with Tailwind and SCSS, FastAPI health endpoint, and Compose definitions for PostgreSQL with pgvector and Ollama.
@@ -15,6 +17,29 @@
 - Document workspace redesign. Upload recovery and search readiness travel across screens. The browser restores chat history, resolves follow-ups against fresh passages, and opens highlighted PDF sources on desktop and mobile. See the [workspace verification and timings](document-workspace-verification.md).
 - Ask PDFs document scope. Readers can choose the ready PDFs that support an answer. The composer and saved turns show their scope, and stale selections prompt recovery. See the [browser checks and paired retrieval baseline](document-scope-verification.md).
 - Release workspace. The shared workspace includes theme controls, Activity, and a PDF reader with page navigation and extracted text. Windows and Linux launchers verify the local services, models, workers, and frontend before reporting readiness. See the [current release checks](release-verification.md).
+
+## Next product milestone
+
+**Improve candidate recall across the library.** Whole-library retrieval found the expected passage for 8 of 13 answerable prompts in the archived synthetic corpus. The selected-PDF replay found 13 of 13 with the correct document supplied. Use the paired results to investigate why the five passages missed both whole-library candidate pools. [Candidate ranks](retrieval-verification.md#recorded-candidate-recall) · [Scope comparison](document-scope-verification.md#archived-retrieval-comparison)
+
+- Keep the corpus, questions, and expected page references fixed for the initial comparison.
+- Record misses by candidate branch and report the fused top five, the unanswerable control, and query timings with the proposed change.
+- Verify that selected-PDF scope, deletion, and citation links still work. Adopt a retrieval change when the measured gains justify its latency and operational cost.
+
+## Release follow-up
+
+Track the first clean Compose-managed Ollama run separately from the product roadmap. It should download both default models into an empty model volume, verify the embedding digest, and complete a cited answer from a PDF. The launcher and the live answer have already been checked with installed models. [Release verification](release-verification.md#first-run-verification-gap)
+
+## Later work and scope decisions
+
+| Area | Current scope | When to revisit |
+| --- | --- | --- |
+| Observability | Extraction lifecycle logs and an optional Prometheus overlay. | Add Grafana, Loki, or Tempo when deeper operator diagnostics justify running them. [Observability status](observability-status.md) |
+| Caching and ephemeral state | PostgreSQL, RabbitMQ, and browser state cover the current workflow. | Evaluate Redis when a measured caching or coordination need appears. |
+| Shared hosting | The supported setup uses loopback for one operator. | Plan authentication, authorization, document isolation, and deployment verification together if the app needs shared hosting. |
+| Image-only PDFs | Extraction uses the PDF's existing text layer. | Evaluate OCR when searchable scans become a product requirement. |
+
+The milestone evidence below records what ran and what it measured. The [current release checks](release-verification.md) cover the latest workspace.
 
 ## Document deletion
 
