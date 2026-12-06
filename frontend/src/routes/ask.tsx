@@ -149,9 +149,18 @@ function CitationPreview(props: { source: CitationSource; newTabHref: string; cl
       }}
     >
       <header class="space-y-2">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <p class="text-sm font-medium text-muted">PDF source</p>
-          <button type="button" class={buttonClass} onClick={() => props.close()}>Back to answer</button>
+        <div class="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            class="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-2 text-sm font-medium text-accent hover:bg-subtle active:bg-subtle lg:min-h-9 pointer-coarse:min-h-11"
+            onClick={() => props.close()}
+          >
+            <svg aria-hidden="true" class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M19 12H5m7-7-7 7 7 7" />
+            </svg>
+            Back to answer
+          </button>
+          <p class="text-right text-sm font-medium text-muted">PDF source</p>
         </div>
         <h2 ref={heading} id={headingId} tabindex="-1" class="text-xl font-semibold wrap-anywhere">
           {props.source.filename} · Page {props.source.page.pageNumber}

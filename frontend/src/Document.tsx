@@ -1,6 +1,6 @@
 import type { ParentProps } from 'solid-js';
 import { HydrationScript } from '@solidjs/web';
-import { initializeTheme } from './theme';
+import { initializeTheme, themeFaviconId } from './theme';
 
 // The document shell (the index.html replacement), picked up by the
 // src/Document.* convention; it must render the full <html> and ships no
@@ -13,6 +13,7 @@ export default function Document(props: ParentProps) {
       <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
+        <link id={themeFaviconId} rel="icon" type="image/svg+xml" href="/favicon.svg" />
         <title>Local Forge</title>
         <script>{initializeTheme}</script>
         <HydrationScript />

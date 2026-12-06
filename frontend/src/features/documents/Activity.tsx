@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, For, Show } from 'solid-js';
 import type { JSX } from '@solidjs/web';
 
+import DialogCloseButton from '../../DialogCloseButton';
 import type { DocumentSummary } from './api';
 import { actionClass, dialogClass, quietActionClass, ReadinessBadge, RecoveryActions } from './DocumentControls';
 import { DOCUMENT_UNAVAILABLE, documentHref, useDocumentWorkspace } from './document-workspace';
@@ -195,7 +196,7 @@ export default function Activity() {
         onCancel={(event) => { event.preventDefault(); close(); }}>
         <div class="mb-3 flex items-center justify-between gap-3">
           <h2 id="activity-heading" class="text-xl font-semibold tracking-tight">Activity</h2>
-          <button type="button" ref={closeButton} class={quietActionClass} onClick={close}>Close</button>
+          <DialogCloseButton ref={closeButton} onClick={close} />
         </div>
         <Show when={selected()} fallback={
           <div class="space-y-3">
