@@ -686,6 +686,8 @@ test('opens a streamed citation beside its answer and returns focus after closin
   expect(fetchDocument.mock.calls.some(([path]) => path === `/api${sourcePath}/preview?start=0&end=40`)).toBe(true);
 
   await stream.write(nextParagraph);
+  expect(await view.findByText(nextParagraph.text)).toBeInTheDocument();
+  expect(heading).toHaveFocus();
   fireEvent.keyDown(heading, { key: 'Escape' });
   await waitFor(() => expect(view.getAllByRole('link', { name: citationName })[0]).toHaveFocus());
   expect(view.getByText(nextParagraph.text)).toBeInTheDocument();
